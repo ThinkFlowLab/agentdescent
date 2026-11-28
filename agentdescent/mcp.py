@@ -108,7 +108,12 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "write the user's files. Call this when the user wants to see "
         "AgentDescent work, has no cases or key yet, or wants to know whether "
         "a named card can run — before doctor / plan / start. This is a short "
-        "synchronous smoke, not a detached start."),
+        "synchronous smoke, not a detached start. After a run, `next` names "
+        "Path A tools (`show`, `apply` with dry_run=true, then "
+        "`algorithm_spec`, or `list_algorithms` then `algorithm_spec` when no "
+        "card was named), not CLI verbs. A card that cannot run offline "
+        "returns `ok: false` and names `algorithm_spec` rather than a CLI "
+        "run recipe."),
     "doctor": (
         "Check what this machine can run: which worker agent CLIs (claude, codex, dsh, "
         "opencode) "
@@ -455,6 +460,58 @@ def _failed_plan_next() -> str:
     return (
         "fix the written spec, then call plan with that spec and "
         "probe=true; if that refuses, follow its next and do not start"
+    )
+
+
+def _mcp_demo_next(payload: Dict[str, Any]) -> List[str]:
+    """Host-facing ``next`` after MCP ``demo`` finishes a run (#1307).
+
+    ``demo_payload`` is shared with the CLI, so its ``next`` names
+    ``agentdescent show`` / ``algorithms run`` / ``init`` / ``plan --probe``
+    / ``evolve``. Hosts should call Path A tools, not a CLI they may not
+    have. ``algorithm_spec`` already returns the probed, capped first-run
+    ``next``, so this list stops there and tells the host to follow it.
+    The CLI ``demo`` / ``demo --json`` next is unchanged.
+    """
+    inspect = [
+        "call show with this run_id",
+        "call apply with this run_id and dry_run=true to preview the write",
+    ]
+    if payload.get("algorithm"):
+        own = (
+            "to run this card on the user's data, call algorithm_spec with "
+            "the name, their path and cases, and model and base_url (never "
+            "guess those), plus rounds=1 and workers=1; if that refuses, "
+            "follow its next and do not start; otherwise follow its next"
+        )
+    else:
+        own = (
+            "to run on the user's data, call list_algorithms and then "
+            "algorithm_spec with the card they pick, their path and cases, "
+            "and model and base_url (never guess those), plus rounds=1 and "
+            "workers=1; if that refuses, follow its next and do not start; "
+            "otherwise follow its next"
+        )
+    return [*inspect, own]
+
+
+def _mcp_demo_error(message: str) -> str:
+    """Rewrite a live-model CLI refusal into tool language (#1307).
+
+    The shared ``demo_payload`` error tells the operator to run
+    ``agentdescent algorithms run … --model / --base-url``. Hosts should
+    call ``algorithm_spec`` instead. Other ``SpecError`` messages are
+    left alone. No model name is guessed.
+    """
+    marker = "Run it for real with `agentdescent algorithms run "
+    idx = message.find(marker)
+    if idx < 0:
+        return message
+    return (
+        message[:idx]
+        + "Run it for real by calling algorithm_spec with the name, "
+          "their path and cases, and model and base_url (never guess "
+          "those). Call describe_algorithm first for its parameters"
     )
 
 
@@ -814,9 +871,13 @@ class Tools:
              kind: Optional[str] = None) -> Dict[str, Any]:
         """Zero-key smoke: the MCP form of ``agentdescent demo --json`` (#903)."""
         try:
-            return demo_payload(algorithm, kind=kind, store=self.store)
+            payload = demo_payload(algorithm, kind=kind, store=self.store)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_demo_error(str(e))}
+        # #1307: the shared payload's next (and live-model refusal) name
+        # CLI verbs; hosts should call Path A tools instead.
+        payload["next"] = _mcp_demo_next(payload)
+        return payload
 
     def doctor(self, home: Optional[str] = None) -> Dict[str, Any]:
         return doctor_report(home=home) if home is not None else doctor_report()

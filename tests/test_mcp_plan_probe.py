@@ -38,6 +38,14 @@ ARK_SUBSCRIPTION = {
                     "or your subscription has expired."),
     }
 }
+#: An endpoint that answers but does not serve the model named.
+UNSUPPORTED_MODEL = {
+    "error": {"code": "UnsupportedModel",
+              "message": "The model `m` does not exist."},
+}
+GENERIC_SERVER_ERROR = {
+    "error": {"code": "Internal", "message": "boom"},
+}
 
 #: What `Tools().plan(spec)` returns on the default (no-probe) path, for the
 #: spec below: a fresh key set or a dropped key is a shape change a host
@@ -257,3 +265,58 @@ def test_the_plan_description_names_the_already_probed_start():
     text = TOOL_DESCRIPTIONS["plan"]
     assert "probe=true" in text and "max_calls" in text
     assert "only that capped" in text or "naming only that capped" in text
+    # #1309: a refusal next is in tool language, not CLI verbs.
+    assert "doctor" in text and "plan --probe" in text
+    assert "agentdescent doctor" in text
+
+
+def _failed_row_next(payload):
+    failed = [row for row in payload["probe"]["rows"] if row.get("state") == "failed"]
+    assert failed, payload["probe"]["rows"]
+    return failed[0]["next"]
+
+
+def test_a_provider_config_refusal_names_mcp_plan_probe_not_cli(tmp_path, endpoint):
+    """#1309: a config refusal must name the plan tool, not `plan --probe`."""
+    endpoint(code=404, body=UNSUPPORTED_MODEL)
+
+    cli_code, cli_out, cli_err = _cli_plan(_write_spec(tmp_path))
+    cli_payload = json.loads(cli_out)
+    mcp_payload = Tools(str(tmp_path / "runs")).plan(_spec(), probe=True)
+
+    assert cli_code == 1, (cli_code, cli_err)
+    assert (cli_payload["ok"], cli_payload["ready"]) == (False, False)
+    assert (mcp_payload["ok"], mcp_payload["ready"]) == (False, False)
+    assert cli_payload["next"] == (
+        "fix the hint in the error (model name, base URL, or API key "
+        "variable) and re-run plan --probe")
+    assert mcp_payload["next"] == (
+        "fix the hint in the error (model name, base URL, or API key "
+        "variable) and call plan with `spec` and probe=true")
+    assert "agentdescent" not in mcp_payload["next"]
+    assert "plan --probe" not in mcp_payload["next"]
+    assert _failed_row_next(mcp_payload) == mcp_payload["next"]
+    assert _failed_row_next(cli_payload) == cli_payload["next"]
+    assert _Handler.hits == 2
+
+
+def test_a_generic_probe_refusal_names_mcp_doctor_and_plan_not_cli(tmp_path, endpoint):
+    """#1309: a generic refusal must name `doctor` and the plan tool, not CLI verbs."""
+    endpoint(code=500, body=GENERIC_SERVER_ERROR)
+
+    cli_code, cli_out, cli_err = _cli_plan(_write_spec(tmp_path))
+    cli_payload = json.loads(cli_out)
+    mcp_payload = Tools(str(tmp_path / "runs")).plan(_spec(), probe=True)
+
+    assert cli_code == 1, (cli_code, cli_err)
+    assert (cli_payload["ok"], cli_payload["ready"]) == (False, False)
+    assert (mcp_payload["ok"], mcp_payload["ready"]) == (False, False)
+    assert cli_payload["next"] == (
+        "run `agentdescent doctor`, then re-run plan --probe")
+    assert mcp_payload["next"] == (
+        "call doctor, then call plan with `spec` and probe=true")
+    assert "agentdescent" not in mcp_payload["next"]
+    assert "plan --probe" not in mcp_payload["next"]
+    assert _failed_row_next(mcp_payload) == mcp_payload["next"]
+    assert _failed_row_next(cli_payload) == cli_payload["next"]
+    assert _Handler.hits == 2

@@ -178,7 +178,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "one minimal call per model-backed agent (the same preflight as "
         "`plan --probe`); a refusal returns `probe`, and prints the same refusal "
         "contract as the CLI (`ok: false`, `ready: false`) with `next` naming the "
-        "fix, so do not call start then. Pass max_calls (and/or max_usd with "
+        "fix in tool language (`doctor`, `plan(..., probe=true)`), not a CLI "
+        "`plan --probe` or `agentdescent doctor`, so do not call start then. "
+        "Pass max_calls (and/or max_usd with "
         "usd_per_call) to cap the run at the model call; the reply's `call_limit` is "
         "what start would enforce. A successful call without probe returns "
         "`next` naming `plan(spec, probe=true)` and then `start` with "
@@ -515,19 +517,44 @@ def _mcp_demo_error(message: str) -> str:
     )
 
 
+def _mcp_probe_failed_next(text: str) -> str:
+    """Rewrite a shared probe-repair sentence into tool language (#1309).
+
+    ``first_failed_next`` is shared with the CLI, so a ProviderConfigError
+    says ``re-run plan --probe`` and a generic refusal says
+    ``run `agentdescent doctor`, then re-run plan --probe``. Hosts should
+    call ``doctor`` and ``plan(..., probe=true)``, not CLI verbs. Already
+    tool-neutral repairs (subscription / quota) are left alone. The CLI
+    ``plan --probe`` next is unchanged.
+    """
+    rewritten = text.replace(
+        "run `agentdescent doctor`, then re-run plan --probe",
+        "call doctor, then call plan with `spec` and probe=true",
+    )
+    return rewritten.replace(
+        "re-run plan --probe",
+        "call plan with `spec` and probe=true",
+    )
+
+
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
     """Add the #1048 preflight to a successful ``plan`` when asked (#1094).
 
     The body is the same ``probe_payload`` the CLI's ``plan --probe`` runs, so
-    a host gets the same rows and the same repair sentence instead of a second
-    implementation. A refusal prints the one contract both surfaces carry
-    (#1175): ``ok: false``, ``ready: false`` and ``next`` replaced with that
+    a host gets the same rows and the same repair instead of a second
+    implementation. A refusal prints the contract both surfaces carry
+    (#1175): ``ok: false``, ``ready: false``, and ``next`` replaced with that
     repair, so a host following ``next`` must not start a run that cannot work
     and a host porting its check from the CLI reads the same keys. A success
     sets ``next`` to the capped ``start`` only (#1303), so the host is not
-    told to probe again and is not left without a cap. ``probe`` is
-    added only when the caller asked for it -- plain ``plan`` stays the free
-    call that sends nothing, and has no ``ready`` key.
+    told to probe again and is not left without a cap. When the shared
+    repair would name CLI verbs (``plan --probe``, ``agentdescent doctor``),
+    MCP rewrites ``next`` (and the failed row's ``next``) into tool language
+    (#1309), the same surface split the successful next already has.
+    Subscription and quota sentences stay shared because they are already
+    tool-neutral. ``probe`` is added only when the caller asked for it --
+    plain ``plan`` stays the free call that sends nothing, and has no
+    ``ready`` key.
     """
     from .probe import first_failed_next, probe_payload
 
@@ -536,7 +563,15 @@ def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
     payload["ready"] = bool(result.get("ok", True))
     if not payload["ready"]:
         payload["ok"] = False
-        payload["next"] = first_failed_next(result)
+        payload["next"] = _mcp_probe_failed_next(first_failed_next(result))
+        rows = result.get("rows")
+        if isinstance(rows, list):
+            result["rows"] = [
+                {**row, "next": _mcp_probe_failed_next(row["next"])}
+                if isinstance(row, dict) and isinstance(row.get("next"), str)
+                else row
+                for row in rows
+            ]
     else:
         payload["next"] = _first_run_next(payload, already_probed=True)
     return payload

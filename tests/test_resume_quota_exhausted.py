@@ -119,7 +119,8 @@ def test_mcp_resume_reports_the_same_refusal(tmp_path, launches):
     out = Tools(store).resume(rd.run_id)
     assert "error" in out
     assert f"cannot resume {rd.run_id}" in out["error"]
-    assert RESET in out["error"] and "--force" in out["error"]
+    assert RESET in out["error"] and "force=true" in out["error"]
+    assert "--force" not in out["error"]
     assert launches == []
 
 

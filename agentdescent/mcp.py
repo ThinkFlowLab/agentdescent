@@ -183,7 +183,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "`plan --probe`); a refusal returns `probe`, and prints the same refusal "
         "contract as the CLI (`ok: false`, `ready: false`) with `next` naming the "
         "fix in tool language (`doctor`, `plan(..., probe=true)`), not a CLI "
-        "`plan --probe` or `agentdescent doctor`, so do not call start then. "
+        "`plan --probe` or `agentdescent doctor`, so do not call start then. A missing-CLI "
+        "or similar refusal's `error` names `doctor`, not "
+        "`agentdescent doctor`. "
         "Pass max_calls (and/or max_usd with "
         "usd_per_call) to cap the run at the model call; the reply's `call_limit` is "
         "what start would enforce. A successful call without probe returns "
@@ -197,7 +199,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "Start an evolution run in the background and return its run_id at once. The run "
         "is a detached process; poll `status` about once per round (not more often) and "
         "read `show` when it is done. Never call start without having shown the user the "
-        "plan. A run costs real agent calls: rounds x n_workers x tasks. Pass max_calls "
+        "plan. A refusal's `error` names `doctor`, not "
+        "`agentdescent doctor`. A run costs real agent calls: rounds x n_workers x tasks. Pass max_calls "
         "(and/or max_usd with usd_per_call) to stop it at that many model calls; a bad "
         "value refuses before any run exists, and an operator ceiling lowers the number "
         "rather than raising it. When the spec has "
@@ -252,7 +255,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "picks up where it left off). `run_id` may be `latest` or `last` for the newest "
         "run (same as the CLI). Refuses, with the provider's reset time when it named "
         "one, a run whose last failure was a spent quota (`QuotaExhausted`): wait for "
-        "that reset, or pass `force=true` to retry now. Returns the new status."),
+        "that reset, or pass `force=true` to retry now, not `--force`. A "
+        "missing-host refusal names `doctor`, not `agentdescent doctor`. "
+        "Returns the new status."),
     "audit_status": (
         "Read a sparse-audit JSONL: how biased the run's cheap verifier is against ground "
         "truth (`delta_hat`), how *scattered* that error is (`resid_sd` -- the number the "
@@ -708,6 +713,33 @@ def _mcp_apply_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             for k, v in plan.items()
         }
     return payload
+
+
+def _mcp_gate_wording(text: str) -> str:
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317).
+
+    ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
+    ``require_resume_not_quota_exhausted``, and kind-guess hints are shared
+    with the CLI, so a refusal's ``error`` says ``see `agentdescent doctor```,
+    ``pass --force``, ``re-run init / `algorithms run` with `--model` /
+    `--base-url```, or ``pass --kind``. Hosts should call ``doctor``,
+    ``algorithm_spec`` with ``model`` and ``base_url``, ``resume`` with
+    ``force=true``, or pass ``kind``, not a CLI they may not have. The CLI
+    ``plan`` / ``evolve`` / ``resume`` / ``algorithms run`` wording is
+    unchanged.
+    """
+    rewritten = text
+    replacements = (
+        ("see `agentdescent doctor`", "call `doctor`"),
+        ("or omit --agent for the default", "or omit `agent` for the default"),
+        ("re-run init / `algorithms run` with `--model` / `--base-url`",
+         "call algorithm_spec with `model` and `base_url`"),
+        ("pass --force", "pass force=true"),
+        ("pass --kind", "pass `kind`"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    return rewritten
 
 
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
@@ -1254,6 +1286,8 @@ class Tools:
                 "the `cases` path you passed").replace(
                 "pass a cases.jsonl as the third argument "
                 "(see `agentdescent algorithms run --help`)", "pass `cases`")
+            # #1317: a failed plan / kind guess still names CLI verbs.
+            result["error"] = _mcp_gate_wording(result["error"])
         if isinstance(result.get("spec"), str):
             # The CLI's legacy `spec` (a path) would read as the dict for start.
             result.pop("spec")
@@ -1301,6 +1335,12 @@ class Tools:
             if ticket.get("remaining") == 0:
                 return self._ticket_refusal(ticket, limit)
         if not payload.get("ok", True):
+            # #1317: shared hard-error text names CLI verbs (`agentdescent
+            # doctor`, `init` / `algorithms run --model`). Hosts should
+            # call Path A tools; rewrite here and leave cli.py for the CLI.
+            err = payload.get("error")
+            if isinstance(err, str):
+                payload["error"] = _mcp_gate_wording(err)
             return payload
         if not probe:
             # #1296: a host that called plan directly still needs the
@@ -1362,9 +1402,9 @@ class Tools:
             # return ok/started and then fail only in log.txt (#342).
             runstore.require_budget_pair(budget_usd, usd_per_call)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         except runstore.RunStoreError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         if os.environ.get(NESTED_ENV):
             # This server is running inside a worker of another run (the plugin
             # that hosts it is being evolved). The transcript should still show
@@ -1382,7 +1422,7 @@ class Tools:
             # After the nested stub above so #346 stays fail-closed for real starts.
             require_cli_on_path(es)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         # Same seed+one-round budget warning plan emits (#764); hosts that skip
         # plan still hear that budget_usd only binds between rounds.
         budget_warn = budget_round_overshoot_warning(
@@ -1416,7 +1456,7 @@ class Tools:
                                      max_calls=applied, max_usd=max_usd,
                                      env=self._ticket_env(limit, max_calls))
             except runstore.RunStoreError as e:
-                return {"ok": False, "error": str(e), "run_id": rd.run_id,
+                return {"ok": False, "error": _mcp_gate_wording(str(e)), "run_id": rd.run_id,
                         "dir": rd.path}
             self._ticket_reserve(rd.run_id, applied)
         out = {"ok": True, "run_id": rd.run_id, "state": st.state, "pid": st.pid,
@@ -1537,7 +1577,7 @@ class Tools:
                 out["call_limit"] = limit
             return out
         except (runstore.RunStoreError, SpecError) as e:
-            return {"error": str(e)}
+            return {"error": _mcp_gate_wording(str(e))}
 
     # -- resources --------------------------------------------------------------
 

@@ -32,6 +32,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import secrets
 import threading
 from typing import Annotated, Any, Dict, List, Optional, Sequence, Tuple
@@ -215,7 +216,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "written, extra files, backups); for text, the evolved instruction. Also the "
         "outcomes() histogram that says why proposals were committed or refused. Pass the "
         "run_id from start, or `latest`/`last` for the newest run (same as the CLI). "
-        "Explain what changed and why; do not paste the whole tree."),
+        "Explain what changed and why; do not paste the whole tree. `apply_plan` and refusals name Path A fields (`to`, `from`, `install_to`), not CLI flags such as `--to FILE`."),
     "diagnose": (
         "Explain why a run ended where it did: solved, seed-already-solved, "
         "partial-improvement, running, "
@@ -237,7 +238,11 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "backup=false. Ask the user explicitly before calling this; use dry_run=true to "
         "preview. Returns written / unchanged / backup; `noop: true` means the target "
         "already matched, so nothing was written and no backup exists -- tell the user "
-        "nothing changed. Otherwise tell them the backup path afterwards."),
+        "nothing changed. Otherwise tell them the backup path afterwards. "
+        "Refusals name Path A fields (`to`, `from`, `install_to`), not CLI "
+        "flags; a grok-bot refusal tells the host to call apply with `to` "
+        "(not `agentdescent apply --to`) and then ask Grok Bot to save the "
+        "listed files."),
     "cancel": (
         "Stop a running evolution and every worker agent it started. `run_id` may be "
         "`latest` or `last` for the newest run (same as the CLI). The run keeps its "
@@ -626,6 +631,83 @@ def _mcp_diagnose_recommendation(text: str, run_id: str) -> str:
     for old, new in replacements:
         rewritten = rewritten.replace(old, new)
     return rewritten
+
+
+def _mcp_apply_wording(text: str) -> str:
+    """Rewrite shared apply/show CLI flags into Path A field names (#1315).
+
+    ``apply_payload`` / ``show_payload`` / ``_grok_bot_apply_message`` are
+    shared with the CLI, so refusals name ``--to FILE``, ``--from``,
+    ``--install-to``, ``--home``, and ``agentdescent apply … --to …``.
+    Hosts should use the Path A fields ``to`` / ``from`` / ``install_to``
+    / ``home`` and the ``apply`` / ``show`` tools, not a CLI they may not
+    have. The CLI ``apply`` / ``show`` wording is unchanged.
+    """
+    if text == "--to PATH":
+        return "to"
+
+    def _cli_apply(match: re.Match[str]) -> str:
+        dest = match.group(2)
+        return (
+            f"call apply with this run_id and to={dest} "
+            "(do not pass install_to=grok-bot)"
+        )
+
+    rewritten = text.replace(
+        "materialize with `agentdescent apply <run_id> --to <dir>`",
+        "materialize by calling apply with the run_id and to=<dir> "
+        "(do not pass install_to=grok-bot)",
+    )
+    rewritten = re.sub(
+        r"`agentdescent apply ([^` ]+) --to ([^`]+)`",
+        _cli_apply,
+        rewritten,
+    )
+    replacements = (
+        ("pass --to FILE to write it to a file, or read it with `show`",
+         "pass to set to a file, or read it with show"),
+        ("pass --to PATH to write the rule, or read it with `show`",
+         "pass to set to a path to write the rule, or read it with show"),
+        ("pass --to FILE to write it to a file",
+         "pass to set to a file"),
+        ("pick another --to",
+         "pick another to path"),
+        ("--to/--install-to",
+         "to/install_to"),
+        ("--install-to",
+         "install_to"),
+        ("--from",
+         "from"),
+        ("--to",
+         "to"),
+        ("--home",
+         "home"),
+        ("--dry-run",
+         "dry_run=true"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    return rewritten
+
+
+def _mcp_apply_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite host-facing apply/show wording in a returned payload (#1315)."""
+    err = payload.get("error")
+    if isinstance(err, str):
+        payload["error"] = _mcp_apply_wording(err)
+    notes = payload.get("notes")
+    if isinstance(notes, list):
+        payload["notes"] = [
+            _mcp_apply_wording(n) if isinstance(n, str) else n for n in notes]
+    elif isinstance(notes, str):
+        payload["notes"] = _mcp_apply_wording(notes)
+    plan = payload.get("apply_plan")
+    if isinstance(plan, dict):
+        payload["apply_plan"] = {
+            k: (_mcp_apply_wording(v) if isinstance(v, str) else v)
+            for k, v in plan.items()
+        }
+    return payload
 
 
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
@@ -1243,9 +1325,13 @@ class Tools:
 
     def show(self, run_id: str, diff: bool = True) -> Dict[str, Any]:
         try:
-            return show_payload(run_id, store=self.store, diff=diff)
+            payload = show_payload(run_id, store=self.store, diff=diff)
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_apply_wording(str(e))}
+        # #1315: the shared apply_plan / refusals name CLI flags
+        # (`--to FILE`, `agentdescent apply`). Hosts should use Path A
+        # fields; rewrite here and leave cli.py for the CLI.
+        return _mcp_apply_payload(payload)
 
     def diagnose(self, run_id: str) -> Dict[str, Any]:
         from .diagnose import diagnose_payload
@@ -1371,9 +1457,10 @@ class Tools:
                 existing = payload.get("notes")
                 payload["notes"] = (
                     list(existing) + notes if isinstance(existing, list) else notes)
-            return payload
+            # #1315: shared refusals and notes name CLI flags / verbs.
+            return _mcp_apply_payload(payload)
         except (runstore.RunStoreError, OSError, ValueError) as e:
-            return {"error": str(e)}
+            return {"error": _mcp_apply_wording(str(e))}
 
     def cancel(self, run_id: str) -> Dict[str, Any]:
         try:

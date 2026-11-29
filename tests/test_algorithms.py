@@ -1135,8 +1135,6 @@ def test_card_vs_research_port_fidelity_fields():
 
 def test_show_and_describe_name_the_run_recipe(capsys):
     """#1293: list/show/describe include a copyable algorithms run recipe."""
-    from agentdescent.mcp import Tools
-
     flags = "--model <model> [--base-url <url>]"
     cases = {
         "gepa": "<your-prompt.txt>",
@@ -1148,17 +1146,11 @@ def test_show_and_describe_name_the_run_recipe(capsys):
                 f"<your-cases.jsonl> {flags}")
         card = algorithms.get(name).describe()
         assert card["run"] == want, name
-        assert Tools(None).describe_algorithm(name)["run"] == want
         assert cli.main(["algorithms", "show", name, "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["run"] == want
         assert cli.main(["algorithms", "show", name]) == 0
         text = capsys.readouterr().out
         assert f"run:         {want}" in text
-
-    # MCP list uses describe(), so each row carries the same recipe.
-    listed = {a["name"]: a["run"] for a in Tools(None).list_algorithms()["algorithms"]}
-    for name, target in cases.items():
-        assert listed[name].endswith(flags) and f" {target} " in listed[name]
 
     # No shipped card is skill_library-only; pin that placeholder anyway.
     lib = algorithms.run_recipe("demo_lib", ("skill_library",))

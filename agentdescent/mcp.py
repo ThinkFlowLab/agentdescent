@@ -126,7 +126,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "run that fails on round one."),
     "list_algorithms": (
         "List Algorithm *cards* a spec can ask for (`algorithm` field): name, summary, "
-        "kinds, fidelity, and surface=card. Pass `kind` to filter to cards that run on "
+        "kinds, fidelity, and surface=card. Each card's `run` names `algorithm_spec` "
+        "with the path, cases, and model and base_url (never guess those), not a CLI "
+        "`algorithms run` recipe. Pass `kind` to filter to cards that run on "
         "that host artifact (text/skill_dir/…). Same-name examples/<algo>/ research "
         "ports are NOT listed — they are source-only and may differ in fidelity. Call "
         "when the user names a method or asks what exists; if they named none, the "
@@ -140,12 +142,13 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "archive, not a run store."),
     "describe_algorithm": (
         "One Algorithm card: summary, kinds, fidelity, surface=card, source, extra "
-        "cost, params, `run` (the copyable `algorithms run` recipe with --model / "
-        "--base-url; never guess those), and — when a same-name examples/<name>/ "
+        "cost, params, `run` (call `algorithm_spec` with the name, path, cases, "
+        "and model and base_url; never guess those), and — when a same-name examples/<name>/ "
         "research port exists — research_port + fidelity_note so you do not claim "
         "paper fidelity for a mechanism slice. Call before setting "
-        "`algorithm: {name, params}` or calling algorithm_spec. Same data "
-        "as `agentdescent algorithms show <name>`."),
+        "`algorithm: {name, params}` or calling algorithm_spec. Same card "
+        "as `agentdescent algorithms show <name>`, except `run` names the "
+        "tool, not the CLI recipe."),
     "algorithm_spec": (
         "Build and plan a starter spec for one named algorithm on the user's target "
         "-- the MCP form of `agentdescent algorithms run NAME PATH [cases]`. Pass the "
@@ -499,6 +502,44 @@ def _mcp_demo_next(payload: Dict[str, Any]) -> List[str]:
             "otherwise follow its next"
         )
     return [*inspect, own]
+
+
+def _mcp_run_recipe(text: str) -> str:
+    """Rewrite the shared CLI ``run`` recipe into Path A tool language (#1313).
+
+    ``Algorithm.describe()`` is shared with the CLI, so ``run`` is
+    ``agentdescent algorithms run NAME TARGET CASES --model <model>
+    [--base-url <url>]``. Hosts should call ``algorithm_spec``, not a
+    CLI they may not have. The CLI ``algorithms show`` / list recipe
+    is unchanged. No model name is guessed.
+    """
+    prefix = "agentdescent algorithms run "
+    suffix = " <your-cases.jsonl> --model <model> [--base-url <url>]"
+    if not text.startswith(prefix):
+        return text
+    rest = text[len(prefix):]
+    if rest.endswith(suffix):
+        head = rest[:-len(suffix)]
+        name, sep, target = head.partition(" ")
+        if sep and name and target:
+            return (
+                f"call algorithm_spec with name={name}, path={target}, "
+                f"cases=<your-cases.jsonl>, and model and base_url "
+                f"(never guess those)"
+            )
+    return (
+        "call algorithm_spec with the name, their path and cases, "
+        "and model and base_url (never guess those)"
+    )
+
+
+def _mcp_algorithm_card(card: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy a card and rewrite its ``run`` field for MCP hosts (#1313)."""
+    out = dict(card)
+    run = out.get("run")
+    if isinstance(run, str):
+        out["run"] = _mcp_run_recipe(run)
+    return out
 
 
 def _mcp_demo_error(message: str) -> str:
@@ -981,7 +1022,8 @@ class Tools:
                     extra = "; " + text.split("; ", 1)[1]
                 return {"error": f"unknown kind {kind!r}; choose from {list(KINDS)}{extra}"}
         payload: Dict[str, Any] = {
-            "algorithms": [a.describe() for a in algorithms.listing(kind)],
+            "algorithms": [_mcp_algorithm_card(a.describe())
+                           for a in algorithms.listing(kind)],
             "surface": "card",
             "note": algorithms.CARDS_VS_PORTS_NOTE,
         }
@@ -1015,7 +1057,8 @@ class Tools:
         from . import algorithms
 
         try:
-            return algorithms.get(name, where="describe_algorithm").describe()
+            return _mcp_algorithm_card(
+                algorithms.get(name, where="describe_algorithm").describe())
         except algorithms.AlgorithmError as e:
             return {"error": str(e)}
 

@@ -220,7 +220,11 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "gate-rejected, no-improvement or unknown, with bounded evidence and the next "
         "step. `run_id` may be `latest` or `last` for the newest run (same as the CLI). "
         "Call this after `show` when the run learned little, instead of guessing "
-        "from the outcome histogram."),
+        "from the outcome histogram. "
+        "`recommendations` name Path A tools (show, apply with dry_run=true, "
+        "resume, status, doctor, plan, diagnose), not CLI verbs such as "
+        "`agentdescent show` or `watch`; a still-running run is followed with "
+        "status, then diagnose when it ends."),
     "apply": (
         "DESTRUCTIVE: write an evolved artifact back over a target. Pass `run_id` to "
         "install a finished run's result (`latest`/`last` = newest run, same as the CLI; optional `to` / `install_to` overrides the run's target; `install_to` accepts a directory path or a host name/alias: `claude-code`, `codex`, `opencode`, `dsh`, `grok-bot`), OR "
@@ -535,6 +539,52 @@ def _mcp_probe_failed_next(text: str) -> str:
         "re-run plan --probe",
         "call plan with `spec` and probe=true",
     )
+
+
+def _mcp_diagnose_recommendations(recs: List[Any], run_id: str) -> List[str]:
+    """Rewrite shared diagnose recommendations into Path A tool language (#1311).
+
+    ``diagnose_payload`` is shared with the CLI, so its recommendations name
+    ``agentdescent show`` / ``apply --dry-run`` / ``resume`` / ``watch`` /
+    ``diagnose`` / ``doctor``. Hosts should call Path A tools, not a CLI they
+    may not have. There is no ``watch`` tool; a still-running run is followed
+    with ``status``, then ``diagnose`` when it ends. The CLI ``diagnose`` /
+    ``diagnose --json`` recommendations are unchanged.
+    """
+    return [_mcp_diagnose_recommendation(str(item), run_id) for item in recs]
+
+
+def _mcp_diagnose_recommendation(text: str, run_id: str) -> str:
+    """Rewrite one shared diagnose recommendation into tool language (#1311)."""
+    rewritten = text
+    # More specific CLI phrases first so a shorter token cannot eat them.
+    replacements = (
+        (f"`agentdescent apply {run_id} --dry-run`, then rerun it without --dry-run",
+         "call apply with this run_id and dry_run=true, then call apply "
+         "without dry_run"),
+        (f"inspect the remaining failures in `agentdescent show {run_id} --json`",
+         "call show with this run_id and inspect the remaining failures"),
+        (f"read status.json (`agentdescent show {run_id}`) for the first failure",
+         "call show with this run_id for the first failure"),
+        (f"`agentdescent show {run_id}`",
+         "call show with this run_id"),
+        (f"follow it with `agentdescent watch {run_id}`, then "
+         f"`agentdescent diagnose {run_id}` when it ends",
+         "poll it with status, then call diagnose when it ends"),
+        (f"`agentdescent resume {run_id}`",
+         "call resume with this run_id"),
+        ("run `agentdescent doctor` before retrying",
+         "call doctor before retrying"),
+        ("(`agentdescent doctor`)",
+         "(call doctor)"),
+        ("run `show --json` and read samples/rejected",
+         "call show with this run_id and read samples/rejected"),
+        ("re-run `plan` with the same data",
+         "call plan with the same spec"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    return rewritten
 
 
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
@@ -1158,9 +1208,17 @@ class Tools:
         from .diagnose import diagnose_payload
 
         try:
-            return diagnose_payload(run_id, store=self.store).to_dict()
+            payload = diagnose_payload(run_id, store=self.store).to_dict()
         except runstore.RunStoreError as e:
             return {"error": str(e)}
+        # #1311: the shared payload's recommendations name CLI verbs
+        # (`agentdescent show` / `apply --dry-run` / `watch`). Hosts should
+        # call Path A tools; rewrite here and leave diagnose.py for the CLI.
+        recs = payload.get("recommendations")
+        if isinstance(recs, list):
+            payload["recommendations"] = _mcp_diagnose_recommendations(
+                recs, str(payload.get("run_id") or run_id))
+        return payload
 
     # -- side effects -----------------------------------------------------------
 

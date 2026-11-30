@@ -766,6 +766,11 @@ def _mcp_gate_wording(text: str) -> str:
          "re-call algorithm_spec with `model` and `base_url`"),
         ("pass `--model` / `--base-url`",
          "pass `model` and `base_url`"),
+        ("that `init` wrote; put the real value there "
+         "(it comes from the user, never guess it)",
+         "that algorithm_spec wrote; re-call algorithm_spec with "
+         "`model` and `base_url` (the real values come from the user, "
+         "never guess them)"),
         ("that `init` wrote", "that algorithm_spec wrote"),
         ("pass --force", "pass force=true"),
         ("pass --kind", "pass `kind`"),

@@ -149,7 +149,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "paper fidelity for a mechanism slice. Call before setting "
         "`algorithm: {name, params}` or calling algorithm_spec. Same card "
         "as `agentdescent algorithms show <name>`, except `run` names the "
-        "tool, not the CLI recipe."),
+        "tool, not the CLI recipe. An unknown name's `error` names "
+        "`list_algorithms`, not `agentdescent algorithms list`."),
     "algorithm_spec": (
         "Build and plan a starter spec for one named algorithm on the user's target "
         "-- the MCP form of `agentdescent algorithms run NAME PATH [cases]`. Pass the "
@@ -172,6 +173,11 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "not start. If planning the written spec fails for another reason, "
         "`next` names a fix of that spec and then `plan(spec, probe=true)`, "
         "not a CLI `plan` command. "
+        "An unknown name or a kind mismatch `error` names `list_algorithms` "
+        "(with `kind` when the kind is known) and, when a one-file text "
+        "retry applies, `algorithm_spec` with `kind=text`, `path`, `cases`, "
+        "and `model` and `base_url` (never guess those), not CLI "
+        "`algorithms list` / `algorithms run` / `init` / `demo --kind`. "
         "Show the estimate, get a yes, then `start` with `max_calls` (and "
         "`max_usd` beside `usd_per_call` when a price is known), starting at "
         "the plan's `agent_calls_upper_bound` (or smaller for a trial). "
@@ -577,6 +583,11 @@ def _mcp_algorithm_card(card: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _mcp_cards_note(note: str) -> str:
+    """Rewrite the shared list note's CLI ``--kind`` into the Path A field (#1321)."""
+    return note.replace("Filter with --kind / kind=", "Filter with `kind`")
+
+
 def _mcp_demo_error(message: str) -> str:
     """Rewrite a live-model CLI refusal into tool language (#1307).
 
@@ -740,6 +751,67 @@ def _mcp_apply_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _mcp_algorithm_error_wording(text: str) -> str:
+    """Rewrite shared algorithm-name / kind-mismatch CLI hints into Path A tools (#1321).
+
+    ``_unknown_algorithm_message`` and ``kind_mismatch_message`` are shared
+    with the CLI, so a refusal says ``(see `agentdescent algorithms list`)``,
+    ``(agentdescent algorithms list --kind K)``, ``omit --algorithm``,
+    ``agentdescent algorithms run … --kind text --model``, ``agentdescent
+    init … --algorithm``, or ``agentdescent demo --kind text --dir``.
+    Hosts should call ``list_algorithms`` (with ``kind`` when it is
+    known) or ``algorithm_spec`` with ``kind=text``, ``path``, ``cases``,
+    and ``model`` and ``base_url``, not a CLI they may not have. The CLI
+    ``algorithms show`` / ``run`` / ``init`` wording is unchanged.
+    """
+    rewritten = text.replace(
+        "(see `agentdescent algorithms list`)",
+        "(call list_algorithms)",
+    )
+    rewritten = rewritten.replace(
+        "omit --algorithm for the default loop",
+        "omit the algorithm for the default recipe",
+    )
+    rewritten = re.sub(
+        r"\(agentdescent algorithms list --kind ([^)]+)\)",
+        r"(call list_algorithms with kind=\1)",
+        rewritten,
+    )
+
+    def _run_retry(match: re.Match[str]) -> str:
+        return (
+            f"call algorithm_spec with name={match.group(1)}, "
+            f"path={match.group(2)}, kind=text, cases, and model and "
+            f"base_url (never guess those)"
+        )
+
+    rewritten = re.sub(
+        r"agentdescent algorithms run (\S+) (.+?) --kind text "
+        r"--model <model> \[--base-url <url>\]",
+        _run_retry,
+        rewritten,
+    )
+
+    def _init_retry(match: re.Match[str]) -> str:
+        return (
+            f"call algorithm_spec with name={match.group(2)}, "
+            f"path={match.group(1)}, kind=text, cases, and model and "
+            f"base_url (never guess those)"
+        )
+
+    rewritten = re.sub(
+        r"agentdescent init (.+?) --kind text \.\.\. --algorithm (\S+) "
+        r"--model <model> \[--base-url <url>\]",
+        _init_retry,
+        rewritten,
+    )
+    rewritten = rewritten.replace(
+        "`agentdescent demo --kind text --dir <dir>`",
+        "a `demo` call with kind=text",
+    )
+    return rewritten
+
+
 def _mcp_gate_wording(text: str) -> str:
     """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319).
 
@@ -777,7 +849,8 @@ def _mcp_gate_wording(text: str) -> str:
     )
     for old, new in replacements:
         rewritten = rewritten.replace(old, new)
-    return rewritten
+    # #1321: unknown-name / kind-mismatch hints still name list / run CLI.
+    return _mcp_algorithm_error_wording(rewritten)
 
 
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
@@ -1177,7 +1250,7 @@ class Tools:
             "algorithms": [_mcp_algorithm_card(a.describe())
                            for a in algorithms.listing(kind)],
             "surface": "card",
-            "note": algorithms.CARDS_VS_PORTS_NOTE,
+            "note": _mcp_cards_note(algorithms.CARDS_VS_PORTS_NOTE),
         }
         errors = algorithms.external_errors()
         if errors:
@@ -1191,7 +1264,7 @@ class Tools:
                 f"no Algorithm card applies to kind {kind!r}; omit algorithm for "
                 "the default recipe, or pick a card from list_algorithms without "
                 "a kind filter (each card lists its kinds). "
-                + algorithms.CARDS_VS_PORTS_NOTE)
+                + _mcp_cards_note(algorithms.CARDS_VS_PORTS_NOTE))
         return payload
 
     def rsi(self, archive: Optional[str] = None, slot: Optional[str] = None,
@@ -1212,7 +1285,7 @@ class Tools:
             return _mcp_algorithm_card(
                 algorithms.get(name, where="describe_algorithm").describe())
         except algorithms.AlgorithmError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_algorithm_error_wording(str(e))}
 
     def algorithm_spec(self, name: str, path: str, cases: Optional[str] = None,
                        kind: Optional[str] = None,
@@ -1259,7 +1332,7 @@ class Tools:
             try:
                 registered = algorithms.get(name, where="algorithm_spec").name
             except algorithms.AlgorithmError as e:
-                return {"ok": False, "error": str(e)}
+                return {"ok": False, "error": _mcp_algorithm_error_wording(str(e))}
             # The description promises no default spec inside a directory
             # target, and after #1108 the root is chosen from the allowlist:
             # when the target is that root, or contains it, the spec landed in

@@ -589,23 +589,38 @@ def _mcp_cards_note(note: str) -> str:
 
 
 def _mcp_demo_error(message: str) -> str:
-    """Rewrite a live-model CLI refusal into tool language (#1307).
+    """Rewrite a demo CLI refusal into tool language (#1307, #1323).
 
     The shared ``demo_payload`` error tells the operator to run
-    ``agentdescent algorithms run … --model / --base-url``. Hosts should
-    call ``algorithm_spec`` instead. Other ``SpecError`` messages are
-    left alone. No model name is guessed.
+    ``agentdescent algorithms run … --model / --base-url``, or names
+    ``demo --kind`` / ``demo --algorithm`` / ``agentdescent algorithms
+    list``. Hosts should call ``algorithm_spec``, pass ``kind`` /
+    ``algorithm``, or call ``list_algorithms``, not a CLI they may not
+    have. The live-model sentence is rewritten first; remaining kind
+    and name refusals go through ``_mcp_gate_wording``. No model name
+    is guessed. The CLI ``demo`` wording is unchanged.
     """
     marker = "Run it for real with `agentdescent algorithms run "
     idx = message.find(marker)
-    if idx < 0:
-        return message
-    return (
-        message[:idx]
-        + "Run it for real by calling algorithm_spec with the name, "
-          "their path and cases, and model and base_url (never guess "
-          "those). Call describe_algorithm first for its parameters"
+    if idx >= 0:
+        message = (
+            message[:idx]
+            + "Run it for real by calling algorithm_spec with the name, "
+              "their path and cases, and model and base_url (never guess "
+              "those). Call describe_algorithm first for its parameters"
+        )
+    rewritten = (
+        message
+        .replace("demo --kind must be", "kind must be")
+        .replace("demo --kind skill_library does not",
+                 "demo with kind=skill_library does not")
+        .replace("demo --kind skill_dir does not",
+                 "demo with kind=skill_dir does not")
+        .replace("demo --kind text:", "demo with kind=text:")
+        .replace("demo --algorithm:", "demo:")
+        .replace("or omit --algorithm", "or omit `algorithm`")
     )
+    return _mcp_gate_wording(rewritten)
 
 
 def _mcp_probe_failed_next(text: str) -> str:
@@ -813,20 +828,22 @@ def _mcp_algorithm_error_wording(text: str) -> str:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
-    ``_starter_model_warnings``, and ``_placeholder_messages`` are shared
-    with the CLI, so a refusal's ``error`` or ``warnings`` say
+    ``_starter_model_warnings``, ``_placeholder_messages``,
+    ``text_target_dir_message``, and ``resolve_kind(..., where="--kind")``
+    are shared with the CLI, so a refusal's ``error`` or ``warnings`` say
     ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
     `algorithms run` with `--model` / `--base-url```, ``re-run with
-    `--model` / `--base-url```, ``that `init` wrote``, or ``pass --kind``.
-    Hosts should call ``doctor``, ``algorithm_spec`` with ``model`` and
-    ``base_url``, ``resume`` with ``force=true``, or pass ``kind``, not a
-    CLI they may not have, and should not be told the placeholders came
-    from ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
-    ``algorithms run`` / ``init`` wording is unchanged.
+    `--model` / `--base-url```, ``that `init` wrote``, ``pass --kind``,
+    ``use --kind skill_dir / skill_library / agent_dir``, or
+    ``--kind must be``. Hosts should call ``doctor``, ``algorithm_spec``
+    with ``model`` and ``base_url``, ``resume`` with ``force=true``, or
+    pass ``kind``, not a CLI they may not have, and should not be told
+    the placeholders came from ``init``. The CLI ``plan`` / ``evolve`` /
+    ``resume`` / ``algorithms run`` / ``init`` wording is unchanged.
     """
     rewritten = text
     replacements = (
@@ -845,6 +862,14 @@ def _mcp_gate_wording(text: str) -> str:
          "never guess them)"),
         ("that `init` wrote", "that algorithm_spec wrote"),
         ("pass --force", "pass force=true"),
+        # #1323: more specific --kind phrases before the generic `pass --kind`.
+        ("use --kind skill_dir / skill_library / agent_dir",
+         "pass `kind` as skill_dir, skill_library, or agent_dir"),
+        ("--kind must be", "kind must be"),
+        ("omit --kind or pass --kind skill_dir or --kind skill_library",
+         "omit `kind` or pass kind=skill_dir or kind=skill_library"),
+        ("omit --kind (the demo picks the text fixture) or pass --kind text",
+         "omit `kind` (the demo picks the text fixture) or pass kind=text"),
         ("pass --kind", "pass `kind`"),
     )
     for old, new in replacements:
@@ -1388,7 +1413,7 @@ class Tools:
                 model=model, base_url=base_url, key_env=key_env, params=clean,
                 out=out, rounds=rounds, workers=workers, usd_per_call=usd_per_call)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         result = _public(obj)
         if isinstance(result.get("error"), str):
             # The CLI hint names its positional; here the field is `cases`.
@@ -1444,9 +1469,11 @@ class Tools:
             limit = _call_limit_payload(max_calls, max_usd, usd_per_call,
                                         spent=self._ticket_spent())
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            # #1323: compose refusals such as text_target_dir_message still
+            # name CLI `--kind`; rewrite here like start already does.
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         except runstore.RunStoreError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         if limit is not None:
             # What `start` would enforce, so the host can show the number the
             # user is agreeing to -- and the clamped one when a ceiling binds.

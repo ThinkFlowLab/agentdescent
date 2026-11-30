@@ -86,8 +86,10 @@ def test_refusals_match_the_cli_and_write_nothing(tmp_path):
         "gepa", str(prompt), str(cases), params={"bogus": 1})["error"]
     assert "params must be an object" in t.algorithm_spec(
         "gepa", str(prompt), str(cases), params=[1])["error"]
-    assert "--kind must be one of" in t.algorithm_spec(
+    kind_err = t.algorithm_spec(
         "gepa", str(prompt), str(cases), kind="nope")["error"]
+    assert "kind must be one of" in kind_err
+    assert "--kind" not in kind_err
     assert not list(tmp_path.glob("agentdescent.*.spec.json"))
 
 

@@ -158,7 +158,7 @@ def test_demo_is_on_path_a_and_runs_offline_without_provider_keys(store, monkeyp
 
 
 def test_demo_refuses_unknown_cards_like_cli(store, capsys):
-    """#903: MCP demo errors match the CLI wording."""
+    """#903 / #1323: MCP and CLI both refuse unknown cards; MCP names tools."""
     from agentdescent import cli
 
     t = Tools(store)
@@ -166,9 +166,16 @@ def test_demo_refuses_unknown_cards_like_cli(store, capsys):
     assert unknown.get("ok") is False
     assert "unknown algorithm 'nope'" in unknown["error"]
     assert "archive_selection" in unknown["error"]
+    assert "call list_algorithms" in unknown["error"]
+    assert "agentdescent algorithms list" not in unknown["error"]
+    assert "demo --algorithm:" not in unknown["error"]
     code = cli.main(["--store", store, "demo", "--algorithm", "nope"])
     err = capsys.readouterr().err
-    assert code == 2 and unknown["error"] in err
+    assert code == 2
+    assert "unknown algorithm 'nope'" in err
+    assert "see `agentdescent algorithms list`" in err
+    assert "demo --algorithm:" in err
+    assert "call list_algorithms" not in err
 
 
 def test_demo_live_model_refusal_names_model_flags(store, monkeypatch):

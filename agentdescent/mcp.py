@@ -165,8 +165,13 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "does not probe or set a per-call cap: after it returns, call "
         "`plan(spec, probe=true)` (or `plan --probe`); if the probe refuses, "
         "give the user `next` and do not start (`ok: false`, `ready: false`). "
-        "If planning the written spec fails, `next` names a fix of that "
-        "spec and then `plan(spec, probe=true)`, not a CLI `plan` command. "
+        "If planning the written spec fails because `model` / `base_url` "
+        "are still placeholders, `warnings`, `error`, and `next` name "
+        "re-calling `algorithm_spec` with `model` and `base_url` (never "
+        "guess those), not CLI `--model` / `--base-url` or `init`, and do "
+        "not start. If planning the written spec fails for another reason, "
+        "`next` names a fix of that spec and then `plan(spec, probe=true)`, "
+        "not a CLI `plan` command. "
         "Show the estimate, get a yes, then `start` with `max_calls` (and "
         "`max_usd` beside `usd_per_call` when a price is known), starting at "
         "the plan's `agent_calls_upper_bound` (or smaller for a trial). "
@@ -482,6 +487,26 @@ def _failed_plan_next() -> str:
     )
 
 
+def _placeholder_refusal_next() -> str:
+    """Host-facing ``next`` when ``algorithm_spec`` left model/URL placeholders (#1319).
+
+    The CLI warning says ``re-run with `--model` / `--base-url``` and the
+    failed-plan retry is to edit the spec and ``plan --probe``. Hosts should
+    re-call this tool with ``model`` and ``base_url`` (never guess those)
+    and must not start.
+    """
+    return (
+        "re-call algorithm_spec with `model` and `base_url` (never guess those) "
+        "and do not start"
+    )
+
+
+def _is_placeholder_refusal(result: Dict[str, Any]) -> bool:
+    """True when the ``algorithm_spec`` failure is still-unfilled placeholders (#1319)."""
+    err = result.get("error")
+    return isinstance(err, str) and "is still the placeholder" in err
+
+
 def _mcp_demo_next(payload: Dict[str, Any]) -> List[str]:
     """Host-facing ``next`` after MCP ``demo`` finishes a run (#1307).
 
@@ -716,17 +741,20 @@ def _mcp_apply_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
-    ``require_resume_not_quota_exhausted``, and kind-guess hints are shared
-    with the CLI, so a refusal's ``error`` says ``see `agentdescent doctor```,
-    ``pass --force``, ``re-run init / `algorithms run` with `--model` /
-    `--base-url```, or ``pass --kind``. Hosts should call ``doctor``,
-    ``algorithm_spec`` with ``model`` and ``base_url``, ``resume`` with
-    ``force=true``, or pass ``kind``, not a CLI they may not have. The CLI
-    ``plan`` / ``evolve`` / ``resume`` / ``algorithms run`` wording is
-    unchanged.
+    ``require_resume_not_quota_exhausted``, kind-guess hints,
+    ``_starter_model_warnings``, and ``_placeholder_messages`` are shared
+    with the CLI, so a refusal's ``error`` or ``warnings`` say
+    ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
+    `algorithms run` with `--model` / `--base-url```, ``re-run with
+    `--model` / `--base-url```, ``that `init` wrote``, or ``pass --kind``.
+    Hosts should call ``doctor``, ``algorithm_spec`` with ``model`` and
+    ``base_url``, ``resume`` with ``force=true``, or pass ``kind``, not a
+    CLI they may not have, and should not be told the placeholders came
+    from ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
+    ``algorithms run`` / ``init`` wording is unchanged.
     """
     rewritten = text
     replacements = (
@@ -734,6 +762,11 @@ def _mcp_gate_wording(text: str) -> str:
         ("or omit --agent for the default", "or omit `agent` for the default"),
         ("re-run init / `algorithms run` with `--model` / `--base-url`",
          "call algorithm_spec with `model` and `base_url`"),
+        ("re-run with `--model` / `--base-url`",
+         "re-call algorithm_spec with `model` and `base_url`"),
+        ("pass `--model` / `--base-url`",
+         "pass `model` and `base_url`"),
+        ("that `init` wrote", "that algorithm_spec wrote"),
         ("pass --force", "pass force=true"),
         ("pass --kind", "pass `kind`"),
     )
@@ -1286,16 +1319,30 @@ class Tools:
                 "the `cases` path you passed").replace(
                 "pass a cases.jsonl as the third argument "
                 "(see `agentdescent algorithms run --help`)", "pass `cases`")
-            # #1317: a failed plan / kind guess still names CLI verbs.
+            # #1317 / #1319: a failed plan / kind guess / placeholder
+            # refusal still names CLI verbs or attributes placeholders
+            # to `init`.
             result["error"] = _mcp_gate_wording(result["error"])
+        warns = result.get("warnings")
+        if isinstance(warns, list):
+            # #1319: starter placeholder warnings say `--model` / `--base-url`.
+            result["warnings"] = [
+                _mcp_gate_wording(w) if isinstance(w, str) else w
+                for w in warns
+            ]
         if isinstance(result.get("spec"), str):
             # The CLI's legacy `spec` (a path) would read as the dict for start.
             result.pop("spec")
         # #1305: a failed plan inherits the CLI retry (`agentdescent plan
         # … --probe`). Hosts need the plan tool, not a CLI verb.
+        # #1319: still-unfilled placeholders are fixed by re-calling this
+        # tool with `model` and `base_url`, not by editing the spec and
+        # planning.
         if not result.get("ok", True):
             nxt = result.get("next")
-            if isinstance(nxt, str) and nxt.startswith("agentdescent plan "):
+            if _is_placeholder_refusal(result):
+                result["next"] = _placeholder_refusal_next()
+            elif isinstance(nxt, str) and nxt.startswith("agentdescent plan "):
                 result["next"] = _failed_plan_next()
         if result.get("ok", True) and obj.get("_stage") == "done":
             from .evolvespec import load_spec

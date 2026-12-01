@@ -843,7 +843,7 @@ def _mcp_algorithm_error_wording(text: str) -> str:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
@@ -856,17 +856,23 @@ def _mcp_gate_wording(text: str) -> str:
     `--base-url```, ``re-run with `--model` / `--base-url```, ``that
     `init` wrote``, ``pass --kind``, ``use --kind skill_dir /
     skill_library / agent_dir``, ``--kind must be``, ``override with
-    `--agent <ref>```, or ``Run `agentdescent doctor` … `--agent
-    <ref>```. Hosts should call ``doctor``, ``algorithm_spec`` with
-    ``model`` and ``base_url`` or ``agent``, ``resume`` with
-    ``force=true``, or pass ``kind``, not a CLI they may not have, and
-    should not be told the placeholders came from ``init``. The CLI
-    ``plan`` / ``evolve`` / ``resume`` / ``algorithms run`` / ``init``
-    wording is unchanged.
+    `--agent <ref>```, ``Run `agentdescent doctor` … `--agent
+    <ref>```, or ``Export a provider key (`agentdescent doctor` …) or
+    pass `--key-env NAME```. Hosts should call ``doctor``,
+    ``algorithm_spec`` with ``model`` and ``base_url``, ``agent``, or
+    ``key_env``, ``resume`` with ``force=true``, or pass ``kind``, not
+    a CLI they may not have, and should not be told the placeholders
+    came from ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
+    ``algorithms run`` / ``init`` wording is unchanged.
     """
     rewritten = _mcp_empty_store_wording(text)
     replacements = (
-        # #1325: more specific worker-selection phrases before shorter tokens.
+        # #1325 / #1329: more specific doctor / worker / key phrases
+        # before shorter tokens such as see `agentdescent doctor`.
+        ("Export a provider key (`agentdescent doctor` lists the ones it "
+         "knows), or pass `--key-env NAME` for one that is set",
+         "Export a provider key (call `doctor` for the ones it knows), "
+         "or re-call algorithm_spec with `key_env` for one that is set"),
         ("Run `agentdescent doctor`, install a CLI, or re-run with "
          "`--agent <ref>` / edit `agent.ref` before `plan`",
          "Call `doctor`, install a CLI, or re-call algorithm_spec with "
@@ -1456,6 +1462,7 @@ class Tools:
         if isinstance(warns, list):
             # #1319: starter placeholder warnings say `--model` / `--base-url`.
             # #1325: no-worker-CLI warnings say `agentdescent doctor` / `--agent`.
+            # #1329: missing-key warnings say `agentdescent doctor` / `--key-env`.
             result["warnings"] = [
                 _mcp_gate_wording(w) if isinstance(w, str) else w
                 for w in warns

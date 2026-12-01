@@ -828,25 +828,36 @@ def _mcp_algorithm_error_wording(text: str) -> str:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
     ``_starter_model_warnings``, ``_placeholder_messages``,
-    ``text_target_dir_message``, and ``resolve_kind(..., where="--kind")``
-    are shared with the CLI, so a refusal's ``error`` or ``warnings`` say
-    ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
-    `algorithms run` with `--model` / `--base-url```, ``re-run with
-    `--model` / `--base-url```, ``that `init` wrote``, ``pass --kind``,
-    ``use --kind skill_dir / skill_library / agent_dir``, or
-    ``--kind must be``. Hosts should call ``doctor``, ``algorithm_spec``
-    with ``model`` and ``base_url``, ``resume`` with ``force=true``, or
-    pass ``kind``, not a CLI they may not have, and should not be told
-    the placeholders came from ``init``. The CLI ``plan`` / ``evolve`` /
-    ``resume`` / ``algorithms run`` / ``init`` wording is unchanged.
+    ``text_target_dir_message``, ``resolve_kind(..., where="--kind")``,
+    and the init reporter's worker-selection notes/warnings are shared
+    with the CLI, so a refusal's ``error`` or ``warnings`` (and
+    ``algorithm_spec`` ``notes``) say ``see `agentdescent doctor```,
+    ``pass --force``, ``re-run init / `algorithms run` with `--model` /
+    `--base-url```, ``re-run with `--model` / `--base-url```, ``that
+    `init` wrote``, ``pass --kind``, ``use --kind skill_dir /
+    skill_library / agent_dir``, ``--kind must be``, ``override with
+    `--agent <ref>```, or ``Run `agentdescent doctor` … `--agent
+    <ref>```. Hosts should call ``doctor``, ``algorithm_spec`` with
+    ``model`` and ``base_url`` or ``agent``, ``resume`` with
+    ``force=true``, or pass ``kind``, not a CLI they may not have, and
+    should not be told the placeholders came from ``init``. The CLI
+    ``plan`` / ``evolve`` / ``resume`` / ``algorithms run`` / ``init``
+    wording is unchanged.
     """
     rewritten = text
     replacements = (
+        # #1325: more specific worker-selection phrases before shorter tokens.
+        ("Run `agentdescent doctor`, install a CLI, or re-run with "
+         "`--agent <ref>` / edit `agent.ref` before `plan`",
+         "Call `doctor`, install a CLI, or re-call algorithm_spec with "
+         "`agent` / edit `agent.ref` before `plan`"),
+        ("override with `--agent <ref>`",
+         "re-call algorithm_spec with `agent`"),
         ("see `agentdescent doctor`", "call `doctor`"),
         ("or omit --agent for the default", "or omit `agent` for the default"),
         ("re-run init / `algorithms run` with `--model` / `--base-url`",
@@ -1429,10 +1440,20 @@ class Tools:
         warns = result.get("warnings")
         if isinstance(warns, list):
             # #1319: starter placeholder warnings say `--model` / `--base-url`.
+            # #1325: no-worker-CLI warnings say `agentdescent doctor` / `--agent`.
             result["warnings"] = [
                 _mcp_gate_wording(w) if isinstance(w, str) else w
                 for w in warns
             ]
+        notes = result.get("notes")
+        if isinstance(notes, list):
+            # #1325: auto-picked-worker notes say `--agent`; hosts have `agent`.
+            result["notes"] = [
+                _mcp_gate_wording(n) if isinstance(n, str) else n
+                for n in notes
+            ]
+        elif isinstance(notes, str):
+            result["notes"] = _mcp_gate_wording(notes)
         if isinstance(result.get("spec"), str):
             # The CLI's legacy `spec` (a path) would read as the dict for start.
             result.pop("spec")

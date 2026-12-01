@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agentdescent import cli
-from agentdescent.mcp import TOOL_DESCRIPTIONS, Tools
+from agentdescent.mcp import TOOL_DESCRIPTIONS, Tools, _mcp_gate_wording
 
 @pytest.fixture(autouse=True)
 def _write_allowlist(tmp_path, monkeypatch):
@@ -125,6 +125,7 @@ def test_failed_plan_next_is_mcp_plan_probe_not_cli(tmp_path):
 
 
 def test_same_object_as_algorithms_run_json(tmp_path, capsys):
+    """Shared plan payload matches; MCP missing-key warnings use Path A (#1329)."""
     prompt, cases = _prompt_and_cases(tmp_path)
     out = tmp_path / "cli.spec.json"
     assert cli.main(["--json", "algorithms", "run", "gepa", str(prompt), str(cases),
@@ -133,8 +134,32 @@ def test_same_object_as_algorithms_run_json(tmp_path, capsys):
     from_cli = json.loads(capsys.readouterr().out)
     r = Tools(None).algorithm_spec("gepa", str(prompt), str(cases),
                                    out=str(tmp_path / "mcp.spec.json"), **_FLAGS)
-    for key in ("ok", "tasks", "algorithm", "estimate", "warnings", "notes"):
+    for key in ("ok", "tasks", "algorithm", "estimate"):
         assert r[key] == from_cli[key], key
+    # #1329: MCP rewrites missing-key warnings (and any notes) through
+    # `_mcp_gate_wording` to Path A (`doctor`, `key_env`). CLI
+    # `algorithms run --json` still names `agentdescent doctor` /
+    # `--key-env NAME`.
+    for key in ("warnings", "notes"):
+        raw = from_cli[key]
+        if isinstance(raw, list):
+            assert r[key] == [
+                _mcp_gate_wording(item) if isinstance(item, str) else item
+                for item in raw
+            ], key
+        elif isinstance(raw, str):
+            assert r[key] == _mcp_gate_wording(raw), key
+        else:
+            assert r[key] == raw, key
+    cli_warns = " ".join(w for w in from_cli["warnings"] if isinstance(w, str))
+    mcp_warns = " ".join(w for w in r["warnings"] if isinstance(w, str))
+    if "pass `--key-env NAME`" in cli_warns:
+        assert "`agentdescent doctor`" in cli_warns
+        assert "re-call algorithm_spec with `key_env`" not in cli_warns
+        assert "call `doctor` for the ones it knows" in mcp_warns
+        assert "re-call algorithm_spec with `key_env`" in mcp_warns
+        assert "--key-env" not in mcp_warns
+        assert "agentdescent doctor" not in mcp_warns
 
 
 def test_description_is_written_for_the_model():

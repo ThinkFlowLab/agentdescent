@@ -689,6 +689,20 @@ def _mcp_diagnose_recommendation(text: str, run_id: str) -> str:
     return rewritten
 
 
+def _mcp_empty_store_wording(text: str) -> str:
+    """Rewrite the shared empty-store latest/last CLI hint into Path A tools (#1327).
+
+    ``resolve_run_id`` is shared with the CLI, so an empty store says
+    ``start one with `agentdescent demo` or `agentdescent evolve```.
+    Hosts should call ``demo`` or ``start``, not a CLI they may not have.
+    The CLI wording is unchanged.
+    """
+    return text.replace(
+        "start one with `agentdescent demo` or `agentdescent evolve`",
+        "call `demo` or call `start` with a spec",
+    )
+
+
 def _mcp_apply_wording(text: str) -> str:
     """Rewrite shared apply/show CLI flags into Path A field names (#1315).
 
@@ -699,6 +713,7 @@ def _mcp_apply_wording(text: str) -> str:
     / ``home`` and the ``apply`` / ``show`` tools, not a CLI they may not
     have. The CLI ``apply`` / ``show`` wording is unchanged.
     """
+    text = _mcp_empty_store_wording(text)
     if text == "--to PATH":
         return "to"
 
@@ -849,7 +864,7 @@ def _mcp_gate_wording(text: str) -> str:
     ``plan`` / ``evolve`` / ``resume`` / ``algorithms run`` / ``init``
     wording is unchanged.
     """
-    rewritten = text
+    rewritten = _mcp_empty_store_wording(text)
     replacements = (
         # #1325: more specific worker-selection phrases before shorter tokens.
         ("Run `agentdescent doctor`, install a CLI, or re-run with "
@@ -1526,7 +1541,7 @@ class Tools:
         try:
             payload = status_payload(run_id, store=self.store)
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
         if run_id is not None:
             return payload
         # Wrapped, because a bare list serialises to *zero* content blocks when
@@ -1552,7 +1567,7 @@ class Tools:
         try:
             payload = diagnose_payload(run_id, store=self.store).to_dict()
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
         # #1311: the shared payload's recommendations name CLI verbs
         # (`agentdescent show` / `apply --dry-run` / `watch`). Hosts should
         # call Path A tools; rewrite here and leave diagnose.py for the CLI.
@@ -1680,7 +1695,7 @@ class Tools:
             run_id = resolve_run_id(run_id, store=self.store) or run_id
             return runstore.cancel(run_id, store=self.store).to_dict()
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
 
     def resume(self, run_id: str, budget_usd: Optional[float] = None,
                usd_per_call: Optional[float] = None,

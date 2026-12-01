@@ -78,14 +78,24 @@ def test_mcp_tools_resolve_latest(tmp_path):
 
 
 def test_mcp_empty_store_latest_is_clear(tmp_path):
+    """#1327: MCP names demo / start, not CLI demo / evolve."""
     from agentdescent.mcp import Tools
 
     store = str(tmp_path / "empty")
     t = Tools(store)
-    for fn in (t.show, t.diagnose, t.cancel, t.resume, t.apply):
-        out = fn("latest")
-        assert "error" in out
-        assert "no runs under" in out["error"] and "agentdescent demo" in out["error"]
-    out = t.status("latest")
-    assert "error" in out
-    assert "no runs under" in out["error"]
+    for word in ("latest", "last"):
+        for fn in (t.show, t.diagnose, t.cancel, t.resume, t.apply):
+            out = fn(word)
+            assert "error" in out, (word, fn.__name__, out)
+            err = out["error"]
+            assert "no runs under" in err, err
+            assert "call `demo`" in err and "call `start` with a spec" in err, err
+            assert "agentdescent demo" not in err
+            assert "agentdescent evolve" not in err
+        out = t.status(word)
+        assert "error" in out, (word, out)
+        err = out["error"]
+        assert "no runs under" in err, err
+        assert "call `demo`" in err and "call `start` with a spec" in err, err
+        assert "agentdescent demo" not in err
+        assert "agentdescent evolve" not in err

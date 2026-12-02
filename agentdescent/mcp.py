@@ -839,11 +839,18 @@ def _mcp_algorithm_error_wording(text: str) -> str:
         "`agentdescent demo --kind text --dir <dir>`",
         "a `demo` call with kind=text",
     )
+    # #1333: the #1251 compose note names CLI demo --algorithm / --dir.
+    # Path A demo has `algorithm` and no dir field (it writes to the store).
+    rewritten = re.sub(
+        r"or start from the cases `agentdescent demo --algorithm ([^`]+) --dir <dir>` writes",
+        r"or start from the cases a `demo` call with algorithm=\1 writes",
+        rewritten,
+    )
     return rewritten
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329, #1331).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329, #1331, #1333).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
@@ -866,8 +873,11 @@ def _mcp_gate_wording(text: str) -> str:
     with ``model`` and ``base_url``, ``agent``, or ``key_env``,
     ``resume`` with ``force=true``, or pass ``kind``, not a CLI they
     may not have, and should not be told the placeholders came from
-    ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
-    ``algorithms run`` / ``init`` wording is unchanged.
+    ``init``. The shared #1251 compose note still names
+    ``agentdescent demo --algorithm {name} --dir <dir>``; hosts should
+    call ``demo`` with ``algorithm``. The CLI ``plan`` / ``evolve`` /
+    ``resume`` / ``algorithms run`` / ``init`` / ``demo`` wording is
+    unchanged.
     """
     rewritten = _mcp_empty_store_wording(text)
     replacements = (
@@ -927,6 +937,26 @@ def _mcp_gate_wording(text: str) -> str:
     rewritten = re.sub(r"--agent (\S+):", r"`agent` \1:", rewritten)
     # #1321: unknown-name / kind-mismatch hints still name list / run CLI.
     return _mcp_algorithm_error_wording(rewritten)
+
+
+def _mcp_text_fields(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    """Rewrite string or list-of-string fields through ``_mcp_gate_wording`` (#1333).
+
+    ``plan`` already rewrote hard-error text, but compose ``notes`` and
+    ``warnings`` (and a successful ``start``'s copy of those notes) were
+    returned as the CLI wrote them. Applying the same helper keeps one
+    wording pass. Unknown keys, and non-string items, are left alone.
+    """
+    for key in keys:
+        val = payload.get(key)
+        if isinstance(val, str):
+            payload[key] = _mcp_gate_wording(val)
+        elif isinstance(val, list):
+            payload[key] = [
+                _mcp_gate_wording(item) if isinstance(item, str) else item
+                for item in val
+            ]
+    return payload
 
 
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
@@ -1552,16 +1582,15 @@ class Tools:
             # #1317: shared hard-error text names CLI verbs (`agentdescent
             # doctor`, `init` / `algorithms run --model`). Hosts should
             # call Path A tools; rewrite here and leave cli.py for the CLI.
-            err = payload.get("error")
-            if isinstance(err, str):
-                payload["error"] = _mcp_gate_wording(err)
-            return payload
+            # #1333: compose notes / warnings (the #1251 demo repair among
+            # them) were still the CLI strings; rewrite those too.
+            return _mcp_text_fields(payload, "error", "warnings", "notes")
         if not probe:
             # #1296: a host that called plan directly still needs the
             # preflight and the capped start the CLI plan next already names.
             payload["next"] = _first_run_next(payload)
-            return payload
-        return _with_probe(payload, es)
+            return _mcp_text_fields(payload, "warnings", "notes")
+        return _mcp_text_fields(_with_probe(payload, es), "warnings", "notes")
 
     def status(self, run_id: Optional[str] = None) -> Any:
         try:
@@ -1687,7 +1716,8 @@ class Tools:
                 **({"call_limit": limit} if limit is not None else {})}
         if budget_warn:
             out["warnings"] = [budget_warn]
-        return out
+        # #1333: compose notes still name CLI demo --algorithm / --dir.
+        return _mcp_text_fields(out, "notes", "warnings")
 
     def apply(self, run_id: Optional[str] = None, to: Optional[str] = None,
               dry_run: bool = False, backup: bool = True, *,

@@ -843,32 +843,42 @@ def _mcp_algorithm_error_wording(text: str) -> str:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329).
+    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329, #1331).
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
     ``_starter_model_warnings``, ``_placeholder_messages``,
     ``text_target_dir_message``, ``resolve_kind(..., where="--kind")``,
-    and the init reporter's worker-selection notes/warnings are shared
-    with the CLI, so a refusal's ``error`` or ``warnings`` (and
-    ``algorithm_spec`` ``notes``) say ``see `agentdescent doctor```,
-    ``pass --force``, ``re-run init / `algorithms run` with `--model` /
-    `--base-url```, ``re-run with `--model` / `--base-url```, ``that
-    `init` wrote``, ``pass --kind``, ``use --kind skill_dir /
-    skill_library / agent_dir``, ``--kind must be``, ``override with
-    `--agent <ref>```, ``Run `agentdescent doctor` … `--agent
-    <ref>```, or ``Export a provider key (`agentdescent doctor` …) or
-    pass `--key-env NAME```. Hosts should call ``doctor``,
-    ``algorithm_spec`` with ``model`` and ``base_url``, ``agent``, or
-    ``key_env``, ``resume`` with ``force=true``, or pass ``kind``, not
-    a CLI they may not have, and should not be told the placeholders
-    came from ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
+    the init reporter's worker-selection notes/warnings, and the
+    explicit-``agent`` refusals from ``init_agent_unknown`` /
+    ``init_agent_mismatch`` are shared with the CLI, so a refusal's
+    ``error`` or ``warnings`` (and ``algorithm_spec`` ``notes``) say
+    ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
+    `algorithms run` with `--model` / `--base-url```, ``re-run with
+    `--model` / `--base-url```, ``that `init` wrote``, ``pass --kind``,
+    ``use --kind skill_dir / skill_library / agent_dir``, ``--kind must
+    be``, ``override with `--agent <ref>```, ``Run `agentdescent
+    doctor` … `--agent <ref>```, ``Export a provider key
+    (`agentdescent doctor` …) or pass `--key-env NAME```, ``--agent
+    {ref}:``, ``(`agentdescent doctor` lists them)``, ``did you mean
+    `--agent {ref}`?``, or ```--agent openai_compatible --model M
+    --key-env K```. Hosts should call ``doctor``, ``algorithm_spec``
+    with ``model`` and ``base_url``, ``agent``, or ``key_env``,
+    ``resume`` with ``force=true``, or pass ``kind``, not a CLI they
+    may not have, and should not be told the placeholders came from
+    ``init``. The CLI ``plan`` / ``evolve`` / ``resume`` /
     ``algorithms run`` / ``init`` wording is unchanged.
     """
     rewritten = _mcp_empty_store_wording(text)
     replacements = (
-        # #1325 / #1329: more specific doctor / worker / key phrases
-        # before shorter tokens such as see `agentdescent doctor`.
+        # #1325 / #1329 / #1331: more specific doctor / worker / key /
+        # explicit-agent refusal phrases before shorter tokens such as
+        # see `agentdescent doctor` or omit --agent.
+        ("(`agentdescent doctor` lists them)",
+         "(call `doctor` for the list)"),
+        ("`--agent openai_compatible --model M --key-env K`",
+         "re-call algorithm_spec with `agent` openai_compatible, "
+         "`model` M, and `key_env` K"),
         ("Export a provider key (`agentdescent doctor` lists the ones it "
          "knows), or pass `--key-env NAME` for one that is set",
          "Export a provider key (call `doctor` for the ones it knows), "
@@ -906,6 +916,15 @@ def _mcp_gate_wording(text: str) -> str:
     )
     for old, new in replacements:
         rewritten = rewritten.replace(old, new)
+    # #1331: dynamic --agent {ref} prefix and "did you mean" after the
+    # static example above, so `--agent openai_compatible --model …`
+    # is not eaten as a prefix.
+    rewritten = re.sub(
+        r"did you mean `--agent ([^`]+)`\?",
+        r"did you mean `agent` \1?",
+        rewritten,
+    )
+    rewritten = re.sub(r"--agent (\S+):", r"`agent` \1:", rewritten)
     # #1321: unknown-name / kind-mismatch hints still name list / run CLI.
     return _mcp_algorithm_error_wording(rewritten)
 

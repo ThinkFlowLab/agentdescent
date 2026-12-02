@@ -850,7 +850,9 @@ def _mcp_algorithm_error_wording(text: str) -> str:
 
 
 def _mcp_gate_wording(text: str) -> str:
-    """Rewrite shared plan/start/resume CLI hints into Path A tool language (#1317, #1319, #1323, #1325, #1329, #1331, #1333).
+    """Rewrite shared plan/start/resume/status CLI hints into Path A tools.
+
+    Covers #1317, #1319, #1323, #1325, #1329, #1331, #1333, #1335.
 
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
@@ -875,8 +877,10 @@ def _mcp_gate_wording(text: str) -> str:
     may not have, and should not be told the placeholders came from
     ``init``. The shared #1251 compose note still names
     ``agentdescent demo --algorithm {name} --dir <dir>``; hosts should
-    call ``demo`` with ``algorithm``. The CLI ``plan`` / ``evolve`` /
-    ``resume`` / ``algorithms run`` / ``init`` / ``demo`` wording is
+    call ``demo`` with ``algorithm``. A stored run error may still name
+    ``(`agentdescent doctor`)``; hosts should call ``doctor``. The CLI
+    ``plan`` / ``evolve`` / ``resume`` / ``status`` / ``show`` /
+    ``diagnose`` / ``algorithms run`` / ``init`` / ``demo`` wording is
     unchanged.
     """
     rewritten = _mcp_empty_store_wording(text)
@@ -886,6 +890,8 @@ def _mcp_gate_wording(text: str) -> str:
         # see `agentdescent doctor` or omit --agent.
         ("(`agentdescent doctor` lists them)",
          "(call `doctor` for the list)"),
+        # #1335: leftover parenthetical after the "lists them" phrases.
+        ("(`agentdescent doctor`)", "(`doctor`)"),
         ("`--agent openai_compatible --model M --key-env K`",
          "re-call algorithm_spec with `agent` openai_compatible, "
          "`model` M, and `key_env` K"),
@@ -940,7 +946,7 @@ def _mcp_gate_wording(text: str) -> str:
 
 
 def _mcp_text_fields(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
-    """Rewrite string or list-of-string fields through ``_mcp_gate_wording`` (#1333).
+    """Rewrite string or list-of-string fields through ``_mcp_gate_wording`` (#1333, #1335).
 
     ``plan`` already rewrote hard-error text, but compose ``notes`` and
     ``warnings`` (and a successful ``start``'s copy of those notes) were
@@ -956,6 +962,28 @@ def _mcp_text_fields(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
                 _mcp_gate_wording(item) if isinstance(item, str) else item
                 for item in val
             ]
+    return payload
+
+
+def _mcp_stored_run_wording(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite stored run text that status/show/diagnose return (#1335).
+
+    ``start`` writes compose ``notes`` and later ``error`` / ``stop_detail``
+    into ``status.json`` in the shared CLI wording, which is what the CLI
+    ``status`` / ``show`` / ``diagnose`` must keep. MCP ``plan`` / ``start``
+    already rewrite the fields they return (#1333); a later ``status`` poll,
+    ``show``, or ``diagnose`` still returned that stored text unchanged.
+    Hosts should see Path A tools/fields. The file on disk is left alone.
+    """
+    payload = _mcp_text_fields(
+        payload, "error", "notes", "stop_detail", "warnings", "note",
+        "summary")
+    evidence = payload.get("evidence")
+    if isinstance(evidence, dict):
+        payload["evidence"] = {
+            key: (_mcp_gate_wording(val) if isinstance(val, str) else val)
+            for key, val in evidence.items()
+        }
     return payload
 
 
@@ -1598,13 +1626,16 @@ class Tools:
         except runstore.RunStoreError as e:
             return {"error": _mcp_empty_store_wording(str(e))}
         if run_id is not None:
-            return payload
+            # #1335: stored notes/error still name CLI demo --algorithm /
+            # agentdescent doctor; hosts should see Path A wording.
+            return _mcp_stored_run_wording(payload)
         # Wrapped, because a bare list serialises to *zero* content blocks when
         # it is empty: an agent asking "what is running?" on a fresh machine got
         # back nothing at all and could not tell that from a call that failed.
         # The CLI prints "no runs under <dir>"; this is the same sentence in the
         # shape a tool returns, and it names the store either way.
-        return {"store": runstore.store_path(self.store), "runs": payload}
+        return {"store": runstore.store_path(self.store),
+                "runs": [_mcp_stored_run_wording(row) for row in payload]}
 
     def show(self, run_id: str, diff: bool = True) -> Dict[str, Any]:
         try:
@@ -1614,7 +1645,9 @@ class Tools:
         # #1315: the shared apply_plan / refusals name CLI flags
         # (`--to FILE`, `agentdescent apply`). Hosts should use Path A
         # fields; rewrite here and leave cli.py for the CLI.
-        return _mcp_apply_payload(payload)
+        # #1335: stored error / stop_detail may still name CLI doctor /
+        # demo flags; apply that wording pass too.
+        return _mcp_stored_run_wording(_mcp_apply_payload(payload))
 
     def diagnose(self, run_id: str) -> Dict[str, Any]:
         from .diagnose import diagnose_payload
@@ -1630,7 +1663,8 @@ class Tools:
         if isinstance(recs, list):
             payload["recommendations"] = _mcp_diagnose_recommendations(
                 recs, str(payload.get("run_id") or run_id))
-        return payload
+        # #1335: summary / evidence still quote stored CLI error text.
+        return _mcp_stored_run_wording(payload)
 
     # -- side effects -----------------------------------------------------------
 

@@ -190,7 +190,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "budget (budget is only checked between rounds). When the spec has an "
         "`algorithm`, the resolved name/params are echoed. Pass probe=true to send "
         "one minimal call per model-backed agent (the same preflight as "
-        "`plan --probe`); a refusal returns `probe`, and prints the same refusal "
+        "`plan(spec, probe=true)`); a refusal returns `probe`, and prints the same refusal "
         "contract as the CLI (`ok: false`, `ready: false`) with `next` naming the "
         "fix in tool language (`doctor`, `plan(..., probe=true)`), not a CLI "
         "`plan --probe` or `agentdescent doctor`, so do not call start then. A missing-CLI "
@@ -202,8 +202,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "`next` naming `plan(spec, probe=true)` and then `start` with "
         "`max_calls` from the estimate (or `<N>` if none). A successful "
         "call with probe=true returns `next` naming only that capped "
-        "`start`, the same already-probed advice the CLI `plan --probe` "
-        "prints. Show the user the "
+        "`start` after a successful probe. Show the user the "
         "spec and the estimate and get a yes before calling start."),
     "start": (
         "Start an evolution run in the background and return its run_id at once. The run "
@@ -248,7 +247,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "DESTRUCTIVE: write an evolved artifact back over a target. Pass `run_id` to "
         "install a finished run's result (`latest`/`last` = newest run, same as the CLI; optional `to` / `install_to` overrides the run's target; `install_to` accepts a directory path or a host name/alias: `claude-code`, `codex`, `opencode`, `dsh`, `grok-bot`), OR "
         "pass `from` + `to`/`install_to` to install an on-disk artifact such as a campaign "
-        "`final_target` -- same rules as CLI `apply --from` (`from` requires `to` or `install_to`; mutually "
+        "`final_target` -- same rules as apply with `from` (`from` requires `to` or `install_to`; mutually "
         "exclusive with `run_id`; symlinks refused; `grok-bot` never writes and returns manual save paths). Backs the original up first unless "
         "backup=false. Ask the user explicitly before calling this; use dry_run=true to "
         "preview. Returns written / unchanged / backup; `noop: true` means the target "

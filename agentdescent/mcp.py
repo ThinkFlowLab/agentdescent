@@ -110,7 +110,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "AgentDescent work, has no cases or key yet, or wants to know whether "
         "a named card can run — before doctor / plan / start. This is a short "
         "synchronous smoke, not a detached start. After a run, `next` names "
-        "Path A tools (`show`, `apply` with dry_run=true, then "
+        "Path A tools (`show`, `apply` with dry_run=true and `to` under an "
+        "allowed write root when the demo fixture is outside the default "
+        "allowlist, then "
         "`algorithm_spec`, or `list_algorithms` then `algorithm_spec` when no "
         "card was named), not CLI verbs. A card that cannot run offline "
         "returns `ok: false` and names `algorithm_spec` rather than a CLI "
@@ -239,6 +241,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "Call this after `show` when the run learned little, instead of guessing "
         "from the outcome histogram. "
         "`recommendations` name Path A tools (show, apply with dry_run=true, "
+        "or apply with dry_run=true and `to` under an allowed write root "
+        "when the run's target is outside the write allowlist, "
         "resume, status, doctor, plan, diagnose), not CLI verbs such as "
         "`agentdescent show` or `watch`; a still-running run is followed with "
         "status, then diagnose when it ends."),
@@ -512,19 +516,58 @@ def _is_placeholder_refusal(result: Dict[str, Any]) -> bool:
     return isinstance(err, str) and "is still the placeholder" in err
 
 
-def _mcp_demo_next(payload: Dict[str, Any]) -> List[str]:
-    """Host-facing ``next`` after MCP ``demo`` finishes a run (#1307).
+def _path_outside_write_dirs(path: Optional[str],
+                             write_dirs: Optional[Sequence[str]]) -> bool:
+    """True when ``path`` is set and not under any allowed write root (#1339).
+
+    Used so MCP ``demo`` / ``diagnose`` do not recommend a bare ``apply``
+    that the default allowlist will refuse. An empty allowlist refuses
+    every path. A missing path is not classified as outside, so a
+    diagnose report with no target keeps today's wording.
+    """
+    if not path or not isinstance(path, str) or not path.strip():
+        return False
+    from .surface_common import SurfaceError, ensure_write_path
+
+    try:
+        ensure_write_path(path, name="to", allow=tuple(write_dirs or ()))
+    except SurfaceError:
+        return True
+    return False
+
+
+def _mcp_apply_preview_next(*, needs_to: bool) -> str:
+    """Host-facing ``apply`` preview step; require ``to`` when refused (#1339)."""
+    if needs_to:
+        return (
+            "call apply with this run_id, dry_run=true, and "
+            "to=<a path under an allowed write root> to preview the write"
+        )
+    return "call apply with this run_id and dry_run=true to preview the write"
+
+
+def _mcp_demo_next(payload: Dict[str, Any],
+                   *,
+                   write_dirs: Optional[Sequence[str]] = None) -> List[str]:
+    """Host-facing ``next`` after MCP ``demo`` finishes a run (#1307, #1339).
 
     ``demo_payload`` is shared with the CLI, so its ``next`` names
     ``agentdescent show`` / ``algorithms run`` / ``init`` / ``plan --probe``
     / ``evolve``. Hosts should call Path A tools, not a CLI they may not
     have. ``algorithm_spec`` already returns the probed, capped first-run
     ``next``, so this list stops there and tells the host to follow it.
-    The CLI ``demo`` / ``demo --json`` next is unchanged.
+    When the demo fixture is outside the operator's write allowlist, the
+    apply step also names ``to`` under an allowed root, so the host is
+    not sent to a call the default confinement will refuse. The CLI
+    ``demo`` / ``demo --json`` next is unchanged.
     """
     inspect = [
         "call show with this run_id",
-        "call apply with this run_id and dry_run=true to preview the write",
+        _mcp_apply_preview_next(
+            needs_to=_path_outside_write_dirs(
+                payload.get("dir") if isinstance(payload.get("dir"), str)
+                else None,
+                write_dirs)),
     ]
     if payload.get("algorithm"):
         own = (
@@ -642,27 +685,42 @@ def _mcp_probe_failed_next(text: str) -> str:
     )
 
 
-def _mcp_diagnose_recommendations(recs: List[Any], run_id: str) -> List[str]:
-    """Rewrite shared diagnose recommendations into Path A tool language (#1311).
+def _mcp_diagnose_recommendations(
+        recs: List[Any], run_id: str, *,
+        target: Optional[str] = None,
+        write_dirs: Optional[Sequence[str]] = None) -> List[str]:
+    """Rewrite shared diagnose recommendations into Path A tool language (#1311, #1339).
 
     ``diagnose_payload`` is shared with the CLI, so its recommendations name
     ``agentdescent show`` / ``apply --dry-run`` / ``resume`` / ``watch`` /
     ``diagnose`` / ``doctor``. Hosts should call Path A tools, not a CLI they
     may not have. There is no ``watch`` tool; a still-running run is followed
-    with ``status``, then ``diagnose`` when it ends. The CLI ``diagnose`` /
-    ``diagnose --json`` recommendations are unchanged.
+    with ``status``, then ``diagnose`` when it ends. When the run's target
+    is outside the write allowlist, the apply recommendation also names
+    ``to`` under an allowed root. The CLI ``diagnose`` / ``diagnose --json``
+    recommendations are unchanged.
     """
-    return [_mcp_diagnose_recommendation(str(item), run_id) for item in recs]
+    needs_to = _path_outside_write_dirs(target, write_dirs)
+    return [_mcp_diagnose_recommendation(str(item), run_id, needs_to=needs_to)
+            for item in recs]
 
 
-def _mcp_diagnose_recommendation(text: str, run_id: str) -> str:
-    """Rewrite one shared diagnose recommendation into tool language (#1311)."""
+def _mcp_diagnose_recommendation(text: str, run_id: str, *,
+                                 needs_to: bool = False) -> str:
+    """Rewrite one shared diagnose recommendation into tool language (#1311, #1339)."""
     rewritten = text
+    apply_rewrite = (
+        "call apply with this run_id, dry_run=true, and "
+        "to=<a path under an allowed write root>, then call apply "
+        "without dry_run with the same to"
+        if needs_to else
+        "call apply with this run_id and dry_run=true, then call apply "
+        "without dry_run"
+    )
     # More specific CLI phrases first so a shorter token cannot eat them.
     replacements = (
         (f"`agentdescent apply {run_id} --dry-run`, then rerun it without --dry-run",
-         "call apply with this run_id and dry_run=true, then call apply "
-         "without dry_run"),
+         apply_rewrite),
         (f"inspect the remaining failures in `agentdescent show {run_id} --json`",
          "call show with this run_id and inspect the remaining failures"),
         (f"read status.json (`agentdescent show {run_id}`) for the first failure",
@@ -1360,7 +1418,10 @@ class Tools:
             return {"ok": False, "error": _mcp_demo_error(str(e))}
         # #1307: the shared payload's next (and live-model refusal) name
         # CLI verbs; hosts should call Path A tools instead.
-        payload["next"] = _mcp_demo_next(payload)
+        # #1339: if the temp fixture is outside the write allowlist, name
+        # apply with `to` so the host is not sent to a refused call.
+        payload["next"] = _mcp_demo_next(
+            payload, write_dirs=self.surface_write_dirs)
         return payload
 
     def doctor(self, home: Optional[str] = None) -> Dict[str, Any]:
@@ -1661,9 +1722,21 @@ class Tools:
         recs = payload.get("recommendations")
         if isinstance(recs, list):
             payload["recommendations"] = _mcp_diagnose_recommendations(
-                recs, str(payload.get("run_id") or run_id))
+                recs, str(payload.get("run_id") or run_id),
+                target=self._run_apply_target(str(payload.get("run_id") or run_id)),
+                write_dirs=self.surface_write_dirs)
         # #1335: summary / evidence still quote stored CLI error text.
         return _mcp_stored_run_wording(payload)
+
+    def _run_apply_target(self, run_id: str) -> Optional[str]:
+        """The path a bare ``apply`` would write, or None if unknown."""
+        try:
+            resolved = resolve_run_id(run_id, store=self.store) or run_id
+            rd = runstore.get(resolved, store=self.store)
+            target = EvolveSpec.from_dict(rd.spec_dict()).target
+        except (runstore.RunStoreError, SpecError, OSError, ValueError, TypeError):
+            return None
+        return target if isinstance(target, str) and target.strip() else None
 
     # -- side effects -----------------------------------------------------------
 

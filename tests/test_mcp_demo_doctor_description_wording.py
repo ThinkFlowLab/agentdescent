@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from agentdescent import cli
 from agentdescent.mcp import TOOL_DESCRIPTIONS, build_server
 
@@ -27,6 +29,9 @@ def test_doctor_tool_description_names_home_not_cli():
 
 
 def test_list_tools_serves_the_rewritten_descriptions():
+    # The mcp extra is 3.10+ only; on 3.9 the package is not installed
+    # and other MCP tests already skip with importorskip("mcp").
+    pytest.importorskip("mcp")
     server = build_server(None, advanced=False)
 
     async def go():

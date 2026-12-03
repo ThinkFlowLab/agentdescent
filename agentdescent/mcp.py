@@ -98,9 +98,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "demo": (
         # Keep this list in lockstep with demo.OFFLINE_ALGORITHMS / --help
         # and demo.skip_reason; evoskill runs offline (#1107, #934).
-        "Run the packaged zero-key offline demo and return the same payload as "
-        "`agentdescent demo --json` (ok, run_id, initial_reward, final_reward, "
-        "learned, next). Optional `algorithm` names a card that runs offline "
+        "Run the packaged zero-key offline demo and return a payload with "
+        "`ok`, `run_id`, `initial_reward`, `final_reward`, `learned`, and "
+        "`next`. Optional `algorithm` names a card that runs offline "
         "(archive_selection, evoskill, gepa, dgm, ace, skillopt, rrsi). "
         "evoskill defaults to the `skill_library` fixture. Optional `kind` "
         "selects the offline fixture (`text`, `skill_dir`, or `skill_library`) "
@@ -120,9 +120,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "opencode) "
         "are on PATH, which provider keys are set, whether a container engine and the "
         "git ledger are available, host skill/MCP install state, and which AgentDescent "
-        "version and Python interpreter this server runs (compare with the shell's "
-        "`agentdescent doctor` when results differ). Optional `home` is the same probe "
-        "directory as `agentdescent doctor --home` / `install --home`. Call this FIRST, "
+        "version and Python interpreter this server runs. Optional `home` is the "
+        "probe directory for host skill and MCP install state. Call this FIRST, "
         "before planning a run, and tell the user what is missing instead of starting a "
         "run that fails on round one."),
     "list_algorithms": (

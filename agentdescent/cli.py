@@ -3042,6 +3042,14 @@ def status_payload(run_id: Optional[str], *, store: Optional[str] = None,
             # invites `audit_status` to report an empty store as an answer.
             st["audit_store"] = rd.audit_path
         st["checkpoint"] = _checkpoint_summary(rd)
+        # Failed model calls (#1345). Read from result.json, not status.json,
+        # so the on-disk status shape stays what it was.
+        try:
+            failed_usage = _usage_failures(rd.result())
+        except Exception:  # noqa: BLE001 - status must still return the live line
+            failed_usage = None
+        if failed_usage:
+            st["usage"] = failed_usage
         return st
     return [st.to_dict() for st in runstore.list_runs(store=store)]
 
@@ -3317,6 +3325,35 @@ def _refuse_plan_outside_write_dirs(payload: Dict[str, Any],
         payload["apply_plan"] = {"error": str(e)}
 
 
+
+def _usage_failures(result: Any) -> Optional[Dict[str, Any]]:
+    """Compact usage when a run made failed model calls (#1345).
+
+    Omitted on a healthy run so ``show`` / ``status`` keep the shape they
+    already had. ``tokens`` is prompt + completion, matching ``Usage``.
+    """
+    if result is None:
+        return None
+    usage = getattr(result, "usage", None)
+    if usage is None:
+        return None
+    try:
+        failures = int(getattr(usage, "failures", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if failures <= 0:
+        return None
+    try:
+        calls = int(getattr(usage, "calls", 0) or 0)
+    except (TypeError, ValueError):
+        calls = 0
+    try:
+        tokens = int(getattr(usage, "total_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        tokens = 0
+    return {"calls": calls, "failures": failures, "tokens": tokens}
+
+
 def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
                  max_chars: int = 40_000) -> Dict[str, Any]:
     run_id = resolve_run_id(run_id, store=store) or run_id
@@ -3348,6 +3385,11 @@ def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
                    select_tasks=getattr(result, "select_tasks", 0),
                    outcomes=result.outcomes(),
                    rounds=len(result.history))
+    # Failed model calls (#1345). Only when there were some, so a healthy
+    # run's payload is unchanged.
+    failed_usage = _usage_failures(result)
+    if failed_usage:
+        payload["usage"] = failed_usage
     # Reflector exceptions (#395). Only when there were some, so a healthy run's
     # payload is unchanged.
     perr = sum(h.propose_errors for h in result.history)

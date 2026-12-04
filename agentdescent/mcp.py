@@ -140,7 +140,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "the first and best adopted reward, the gain, the adoption that set the "
         "best, and how many adoptions have happened since. Use it when the user "
         "asks whether the system is still getting better or has plateaued; it is "
-        "read-only and costs no model calls. `--archive` is the consolidation "
+        "read-only and costs no model calls. `archive` is the consolidation "
         "archive, not a run store."),
     "describe_algorithm": (
         "One Algorithm card: summary, kinds, fidelity, surface=card, source, extra "

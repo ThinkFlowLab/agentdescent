@@ -411,8 +411,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "result with `released: false`; ask the user before treating any release as "
         "final. Pass `lineage` to persist and extend the receipt graph."),
     "release_verify": (
-        "Read-only: verify a signed release receipt written by `agentdescent "
-        "release --json`. Recomputes the HMAC over the embedded manifest, so an "
+        "Read-only: verify a signed release receipt written by the `release` "
+        "tool. Recomputes the HMAC over the embedded manifest, so an "
         "edited artifact hash, evidence or signature fails; `valid: false` is a "
         "normal result with a reason, not an error. Pass `key_id` to pin the "
         "expected signer, and `lineage` to require the artifact node to carry the "
@@ -425,21 +425,21 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "every `check` with its status. Pass `audit` (a MetaAuditStore JSONL) to check "
         "verifier bias -- without it that check is a warning, not a pass. `archive` "
         "defaults to $AGENTDESCENT_HOME/archive; a missing one is an error and is never "
-        "created. Same data as `agentdescent safety --json`. Relay the verdict and "
-        "every non-ok check before the user seeds from the archive."),
+        "created. Relay the verdict and every non-ok check before the user seeds "
+        "from the archive."),
     "portfolio": (
         "Read-only: rank a consolidation archive's layers by return per cost and "
         "propose how to split the next budget window between them (`reallocated`, "
         "with a `reasons` line per layer). Only reports the suggestion; nothing is "
         "written or applied. `archive` defaults to $AGENTDESCENT_HOME/archive; a missing "
-        "or empty one is an error. Same data as `agentdescent portfolio --json`."),
+        "or empty one is an error."),
     "audit_trace": (
         "Read-only: trace one archived adoption (`run_id`) through its evidence rings "
         "-- archive record, meta-gain audit, inner-reward audit -- and say whether the "
         "chain is `verified`, with each link's status and reason. Pass `meta_audit` / "
         "`inner_audit` store paths for those rings; a ring with no store is reported as "
-        "missing evidence, not as passing. Same data as `agentdescent audit <run_id> "
-        "--json` (the CLI's --harness ring needs a module reference and is CLI-only)."),
+        "missing evidence, not as passing. The CLI `audit --harness` ring needs a "
+        "module reference and is not available on this tool."),
     "audit_drift": (
         "Chart the correction across verifier versions with an EWMA control chart. A "
         "`bias-up` signal means the loop is finding answers the verifier likes and the "

@@ -402,49 +402,49 @@ argument-hint: <path> [cases.jsonl]
 
 Use the agentdescent skill. The target is `$ARGUMENTS` (a path, optionally
 followed by a cases file). Run `doctor`, build the spec, then `plan` it with
-`--probe` / `probe=true`. If the probe refuses, give me its `next` and do not
+`probe=true`. If the probe refuses, give me its `next` and do not
 `start`. Show me the spec and the estimate, and wait for my yes before
-`start` / `evolve` with `max_calls` (and `max_usd` beside `usd_per_call` when
+`start` with `max_calls` (and `max_usd` beside `usd_per_call` when
 a price is known), starting at the plan's `agent_calls_upper_bound` (or
 smaller for a trial).
 
-If I named a method that is in `agentdescent algorithms list` (for example RRSI
-or archive_selection), set `algorithm` in the spec (or pass `--algorithm` to
-`init`) with its parameters and show me the resolved card and cost in the plan;
-if I did not, use the kind's default recipe.
+If I named a method that `list_algorithms` lists (for example RRSI
+or archive_selection), set `algorithm` in the spec with its parameters and
+show me the resolved card and cost in the plan; if I did not, use the kind's
+default recipe. Without MCP: `plan <spec> --probe`, then `evolve --max-calls N`
+after yes, and pass `--algorithm` to `init` when I named a method.
 """
 
 ALGORITHMS_COMMAND = """---
-description: List, show, or run a named AgentDescent Algorithm card (same as algorithms list/show)
+description: List, show, or run a named AgentDescent Algorithm card
 argument-hint: "[list [--kind K] | show <name> | run <name> <path> [cases.jsonl] [--param k=v...]]"
 ---
 
-Use the agentdescent skill / MCP tools. `$ARGUMENTS` chooses the verb; the data
-is the same as `agentdescent algorithms list` / `show` and the MCP tools
-`list_algorithms` / `describe_algorithm`. Never invent a name.
+Use the agentdescent skill / MCP tools. `$ARGUMENTS` chooses the verb. Call
+`list_algorithms` / `describe_algorithm` / `algorithm_spec`. Never invent a
+name.
 
 These are Algorithm **cards** (wheel mechanism slices, `surface=card`). A
 same-name `examples/<algo>/` research port is a separate source-only script and
 may use a different propose/strategy path — never claim paper/benchmark
-fidelity for a card. Prefer `list --kind <artifact kind>` so ineligible cards
-are not offered.
+fidelity for a card. Prefer `list_algorithms` with the artifact's `kind` so
+ineligible cards are not offered.
 
 Parse `$ARGUMENTS` (trim; empty means `list`):
 
 - **`list`** [optional `--kind K`]: call `list_algorithms` with the artifact's
-  kind when known (or `agentdescent algorithms list [--kind K] [--json]`). Show
-  each name, summary, kinds, fidelity, and `surface=card`. Filter by kind so
-  hosts are not offered cards that cannot run on that artifact.
-- **`show <name>`**: call `describe_algorithm` (or
-  `agentdescent algorithms show <name>`). Show the full card (params, defaults,
-  extra cost, `research_port` / `fidelity_note` when a same-name examples/ port
-  exists). Stop here unless they ask to run it.
+  kind when known. Show each name, summary, kinds, fidelity, and
+  `surface=card`. Filter by kind so hosts are not offered cards that cannot
+  run on that artifact.
+- **`show <name>`**: call `describe_algorithm`. Show the full card (params,
+  defaults, extra cost, `research_port` / `fidelity_note` when a same-name
+  examples/ port exists). Stop here unless they ask to run it.
 - **`run <name> <path>`** [optional `cases.jsonl`] [optional `--param k=v`]:
   call `algorithm_spec` with the name, the absolute path, the absolute cases
   file, the `model` and `base_url` they gave (and `key_env` when several keys
   are set — never guess them), and only the params they gave (validate with
-  `describe_algorithm` / `show` first); it writes and plans the spec and
-  returns `spec`. Run `doctor` first, then `plan` that `spec` with `--probe` /
+  `describe_algorithm` first); it writes and plans the spec and
+  returns `spec`. Run `doctor` first, then `plan` that `spec` with
   `probe=true`. If the probe refuses, give me its `next` and do not `start`.
   Show the resolved algorithm card (including fidelity / surface) and
   estimate, and wait for my yes before `start` with that `spec` and
@@ -457,11 +457,11 @@ Parse `$ARGUMENTS` (trim; empty means `list`):
   trial pass `--rounds 1 --workers 1`.
 
 If they only named a method with no path, `show` it and ask whether to `run`.
+Without MCP: `agentdescent algorithms list [--kind K] [--json]`,
+`agentdescent algorithms show <name>`, and the `algorithms run` recipe
+in the run branch.
 """
 
-# OpenCode discovers legacy singular ``command/`` next to ``skill/`` (plural
-# ``commands/`` also works; install matches the sibling dirs this package uses).
-# Nested ``agentdescent/evolve.md`` → ``/agentdescent/evolve``.
 OPENCODE_EVOLVE_REL = ("command", "agentdescent", "evolve.md")
 OPENCODE_ALGORITHMS_REL = ("command", "agentdescent", "algorithms.md")
 # Codex custom prompts → ``/prompts:evolve`` (same markdown as Claude/OpenCode).

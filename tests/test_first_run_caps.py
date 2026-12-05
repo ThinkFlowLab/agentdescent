@@ -323,8 +323,10 @@ def test_first_run_algorithms_run_recipes_name_model_and_base_url():
     assert "--model" in offer and "--base-url" in offer, offer
     assert "model" in offer and "base_url" in offer, offer
     look = skill.split("For a quick first look at a named method", 1)[1]
-    look = look.split("writes a one-round", 1)[0]
-    assert "--model" in look and "--base-url" in look, look
+    look_mcp, look_cli = look.split("Without MCP:", 1)
+    assert "`model`" in look_mcp and "`base_url`" in look_mcp, look_mcp
+    assert "agentdescent algorithms run" in look_cli
+    assert "--model" in look_cli and "--base-url" in look_cli, look_cli
 
     run_branch = ALGORITHMS_COMMAND.split("**`run", 1)[1]
     assert "--model" in run_branch and "--base-url" in run_branch, run_branch

@@ -14,8 +14,8 @@ written back until the user says so.
 doctor → plan → start → status/show → apply (plus cancel/resume, diagnose,
 list/describe/algorithm_spec).
 Do not reach for audit_*, release, platform, experience, or other satellites
-unless the user asked and the server was started with `--advanced` /
-`AGENTDESCENT_MCP_ADVANCED=1`. See docs/mcp-path-a.md.
+unless the user asked and `AGENTDESCENT_MCP_ADVANCED=1` is set on the server.
+See docs/mcp-path-a.md.
 
 ## Zero-key try first
 

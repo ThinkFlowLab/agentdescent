@@ -2392,7 +2392,7 @@ def build_server(store: Optional[str] = None, *, name: str = "agentdescent",
         "registered on this server."
         if advanced else
         " Advanced tools (audit_*, release, platform, experience, …) are hidden; "
-        "restart with --advanced or AGENTDESCENT_MCP_ADVANCED=1 to expose them."
+        "set AGENTDESCENT_MCP_ADVANCED=1 on the server to expose them."
     )
     server = server_cls(name, **extra, instructions=(
         "AgentDescent evolves skills, agent definitions, prompts, code and host plugins "

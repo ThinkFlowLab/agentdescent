@@ -375,6 +375,11 @@ def test_bare_init_without_model_flags_still_writes_placeholders(tmp_path, monke
     assert "ready" not in plan and "probe" not in plan
     err = plan.get("error", "")
     assert "placeholder" in err.lower() or "your-model" in err, plan
+    nxt = plan.get("next") or ""
+    assert "--model" in nxt and "--base-url" in nxt, nxt
+    assert "placeholders" in nxt, nxt
+    assert "algorithms run" in nxt, nxt
+    assert nxt != f"agentdescent plan {spec} --probe"
 
 
 def _skill_library(root):
@@ -452,3 +457,55 @@ def test_bare_algorithms_run_without_model_flags_still_refuses(tmp_path, monkeyp
     ])
     assert code != 0, text
     assert "<your-model>" in text or "placeholder" in text.lower(), text
+    # #1360: next names the repair, not only plan --probe.
+    assert f"next: re-run algorithms run with --model / --base-url, or fill the placeholders in {out}, then agentdescent plan {out} --probe" in text
+    assert f"next: fix {out}, then agentdescent plan {out} --probe" not in text
+    assert f"next: agentdescent plan {out} --probe" not in text
+
+
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_bare_algorithms_run_json_next_names_the_placeholder_repair(
+        tmp_path, monkeypatch, name):
+    """#1360: algorithms run --json next agrees with the human repair line."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / f"{name}.spec.json"
+    code, text = _run([
+        "--json", "algorithms", "run", name, str(prompt), str(cases),
+        "--rounds", "1", "--workers", "1", "--out", str(out),
+    ])
+    assert code != 0, text
+    payload = json.loads(text)
+    assert payload.get("ok") is False, payload
+    nxt = payload.get("next") or ""
+    assert nxt == (
+        f"re-run algorithms run with --model / --base-url, or fill the "
+        f"placeholders in {out}, then agentdescent plan {out} --probe"
+    ), nxt
+    assert "re-call algorithm_spec" not in nxt
+    assert nxt != f"agentdescent plan {out} --probe"
+
+
+def test_plan_on_placeholder_spec_names_the_repair(tmp_path, monkeypatch):
+    """#1360: plan (human and --json) on a placeholder spec names the repair."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    spec = tmp_path / "spec.json"
+    code, text = _run([
+        "init", str(prompt), "--kind", "text", "--data", str(cases),
+        "--out", str(spec),
+    ])
+    assert code == 0, text
+    want = (
+        f"re-run algorithms run with --model / --base-url, or fill the "
+        f"placeholders in {spec}, then agentdescent plan {spec} --probe"
+    )
+    code, text = _run(["--json", "plan", str(spec)])
+    assert code != 0, text
+    payload = json.loads(text)
+    assert payload.get("ok") is False, payload
+    assert payload.get("next") == want, payload.get("next")
+    code, text = _run(["plan", str(spec)])
+    assert code != 0, text
+    assert f"next: {want}" in text
+    assert f"next: agentdescent plan {spec} --probe" not in text

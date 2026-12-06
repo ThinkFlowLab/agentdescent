@@ -189,8 +189,9 @@ after `doctor`. Do not invent a keyless path for those cards.
    call `rsi` (it reads the consolidation archive, not a run store) rather than
    extrapolating from one run.
 6. **Ask before `apply`.** It overwrites the target (`show` names it); it backs
-   up first. Tell the user the backup path afterwards. If the result has
-   `noop: true` (also visible in `show`'s `apply_plan` and `--dry-run`), the target
+   up first. Preview with `apply(..., dry_run=true)`. Tell the user the backup
+   path afterwards. If the result has `noop: true` (also visible in `show`'s
+   `apply_plan` and an `apply` call with `dry_run=true`), the target
    already matches the run: nothing was written and there is no backup, so say
    "nothing changed", not "applied".
    An evolved prompt or skill is *instruction-shaped by construction* -- that is

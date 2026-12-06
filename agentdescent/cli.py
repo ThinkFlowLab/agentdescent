@@ -1421,6 +1421,46 @@ def _init_then_plan_line(out: str, spec: Dict[str, Any]) -> str:
     return f"agentdescent plan {out} --probe"
 
 
+def _needs_model_url_repair(spec: Dict[str, Any], error: str = "") -> bool:
+    """True when plan refused because model/URL still need filling in (#1360)."""
+    if _starter_has_placeholders(spec):
+        return True
+    err = error or ""
+    return (
+        "is still the placeholder" in err
+        or "re-run init / `algorithms run` with `--model` / `--base-url`" in err
+    )
+
+
+def _model_url_repair_next(out: str) -> str:
+    """CLI ``next`` when the starter still needs ``--model`` / ``--base-url`` (#1360).
+
+    Same repair ``init`` already names, worded as re-run ``algorithms run`` so
+    a user who just ran that verb is not sent only to ``plan --probe``.
+    """
+    return (f"re-run algorithms run with --model / --base-url, or fill the "
+            f"placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _failed_plan_retry_line(out: str, spec: Dict[str, Any], error: str = "") -> str:
+    """``next`` after ``algorithms run`` wrote a spec that plan refused (#694, #1299, #1360)."""
+    if _needs_model_url_repair(spec, error):
+        return _model_url_repair_next(out)
+    return f"agentdescent plan {out} --probe"
+
+
+def _print_algorithms_run_failed_next(out: str, next_line: str) -> None:
+    """Human ``next:`` for a failed ``algorithms run`` plan (#694, #1360).
+
+    A placeholder repair line is already complete, so it is printed as-is
+    (matching ``--json``). Other refusals keep ``fix <out>, then plan --probe``.
+    """
+    if next_line == f"agentdescent plan {out} --probe":
+        print(f"next: fix {out}, then {next_line}")
+    else:
+        print(f"next: {next_line}")
+
+
 def write_starter_spec(
     path: str,
     *,
@@ -2724,11 +2764,18 @@ def cmd_plan(a: argparse.Namespace) -> int:
         else:
             print(f"error: {e}", file=sys.stderr)
         return 2
-    if not a.json and not payload.get("ok", True):
+    if not payload.get("ok", True):
         # A hard check failed (too few tasks, missing CLI, placeholder): same
         # human `error: ...` line on stderr as a spec that does not compile (#553).
-        print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
-        return 2
+        # Placeholder / bare-opencode refusals also name the repair in `next`
+        # so following it is not a second dead end (#1360).
+        if _needs_model_url_repair(spec.to_dict(), payload.get("error") or ""):
+            payload["next"] = _model_url_repair_next(a.spec)
+        if not a.json:
+            print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
+            if payload.get("next"):
+                print(f"next: {payload['next']}")
+            return 2
     # #1252: `evolve` will not spend more than the operator ceiling, so the
     # advice may not name a cap above it. Read it before the opt-in probe: a
     # ceiling `evolve` refuses is not worth a paid call to discover.
@@ -5162,8 +5209,9 @@ def algorithms_run_payload(
         return {"ok": False, "error": str(e), "_stage": "pre"}
     # Once the spec is on disk, a failed plan's next step is to fix it and
     # re-plan with the same preflight the successful path already names
-    # (#694, #1299) -- never `evolve` on a spec plan just refused.
-    retry_line = f"agentdescent plan {out} --probe"
+    # (#694, #1299) -- never `evolve` on a spec plan just refused. A
+    # placeholder / bare-opencode refusal names the --model / --base-url
+    # repair instead of only `plan --probe` (#1360).
     try:
         spec = load_spec(out)
         payload = plan_payload(spec, usd_per_call=usd_per_call)
@@ -5173,7 +5221,7 @@ def algorithms_run_payload(
         # init's notes/warnings (the .bak-N of an overwritten spec, #725) are
         # kept here too: a failed plan is the usual reason to re-run (#749).
         return {"ok": False, "error": err, "spec": out, "spec_path": out,
-                "next": retry_line,
+                "next": _failed_plan_retry_line(out, _spec, err),
                 "warnings": [t for k, t in report if k == "warning"],
                 "notes": [t for k, t in report if k == "note"],
                 "_stage": "plan", "_report": report}
@@ -5192,7 +5240,8 @@ def algorithms_run_payload(
         obj["next"] = _capped_evolve_next(
             out, calls, declared=_declared_cap(spec))
     else:
-        obj["next"] = retry_line
+        obj["next"] = _failed_plan_retry_line(
+            out, spec.to_dict(), payload.get("error") or "")
     obj["_stage"] = "done"
     obj["_report"] = report
     obj["_plan"] = payload
@@ -5263,7 +5312,7 @@ def _cmd_algorithms_run(a: argparse.Namespace) -> int:
         # error: once — but do not re-print matching plan warnings below.
         print(f"error: {err}", file=sys.stderr)
         printed.add(err)
-        print(f"next: fix {out}, then {obj['next']}")
+        _print_algorithms_run_failed_next(out, obj["next"])
         return 2
     payload = obj["_plan"]
     printed = _print_init_report(report)
@@ -5275,7 +5324,7 @@ def _cmd_algorithms_run(a: argparse.Namespace) -> int:
             printed.add(w)
         err = payload.get("error", "plan failed")
         print(f"error: {err}", file=sys.stderr)
-        print(f"next: fix {out}, then {obj['next']}")
+        _print_algorithms_run_failed_next(out, obj["next"])
         return 2
     # Same human form as `plan`: init's `wrote ...` lines above, then the plan
     # summary with `next:` last -- never the JSON document (#919).

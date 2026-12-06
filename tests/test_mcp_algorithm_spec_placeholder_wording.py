@@ -114,6 +114,12 @@ def test_cli_algorithms_run_still_speaks_cli_flags(tmp_path, capsys, monkeypatch
     assert "that `init` wrote" in text
     assert "re-call algorithm_spec" not in text
     assert "that algorithm_spec wrote" not in text
+    nxt = payload.get("next") or ""
+    assert "re-run algorithms run with --model / --base-url" in nxt, nxt
+    assert "placeholders" in nxt, nxt
+    assert f"then agentdescent plan {out} --probe" in nxt, nxt
+    assert nxt != f"agentdescent plan {out} --probe"
+    assert "re-call algorithm_spec" not in nxt
 
 
 def test_algorithm_spec_description_names_placeholder_wording():

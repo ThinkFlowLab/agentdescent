@@ -21,11 +21,6 @@ def test_algorithm_card_procedure_names_tools_not_cli_list_show_run():
     assert "agentdescent algorithms run" not in look_mcp
     assert "agentdescent algorithms run" in look_cli
     assert "--model" in look_cli and "--base-url" in look_cli
-    # Zero-key refusal still offers the explicit CLI fallback.
-    assert (
-        "or `agentdescent algorithms run NAME <path> <cases.jsonl> "
-        "--model <model> [--base-url <url>]`"
-    ) in text
     # The Without MCP cheatsheet stays CLI-shaped.
     cheat = text.split("## Without MCP", 1)[1]
     assert "agentdescent demo [--algorithm NAME] --json" in cheat

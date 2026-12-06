@@ -319,9 +319,14 @@ def test_first_run_algorithms_run_recipes_name_model_and_base_url():
     from agentdescent.integrations import grok_bot_host_md
 
     skill = skill_text()
-    offer = skill.split("`algorithm_spec`", 1)[1].split("after `doctor`", 1)[0]
-    assert "--model" in offer and "--base-url" in offer, offer
-    assert "model" in offer and "base_url" in offer, offer
+    # #1366: Path A names tool fields; CLI --model / --base-url sit behind
+    # Without MCP, not in the unlabelled "or" fallback after algorithm_spec.
+    offer = skill.split("`algorithm_spec`", 1)[1].split("## The procedure", 1)[0]
+    mcp, cli_alt = offer.split("Without MCP:", 1)
+    assert "`model`" in mcp and "`base_url`" in mcp, mcp
+    assert "--model" not in mcp and "--base-url" not in mcp, mcp
+    assert "agentdescent algorithms run" in cli_alt
+    assert "--model" in cli_alt and "--base-url" in cli_alt, cli_alt
     look = skill.split("For a quick first look at a named method", 1)[1]
     look_mcp, look_cli = look.split("Without MCP:", 1)
     assert "`model`" in look_mcp and "`base_url`" in look_mcp, look_mcp

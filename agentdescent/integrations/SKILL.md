@@ -36,8 +36,10 @@ real model and a key):
 Then continue with The procedure for a real run on the user's files. If
 `demo` refuses a card (unknown name, or a kind with no offline fixture),
 surface that error — the same words the CLI prints — and offer
-`algorithm_spec` with the user's `model` / `base_url` (or `agentdescent algorithms run NAME <path> <cases.jsonl> --model <model> [--base-url <url>]`)
-after `doctor`. Do not invent a keyless path for those cards.
+`algorithm_spec` with the user's `model` / `base_url` after `doctor`.
+Without MCP: `agentdescent algorithms run NAME <path> <cases.jsonl>
+--model <model> [--base-url <url>]` after `doctor`. Do not invent a
+keyless path for those cards.
 
 ## The procedure
 

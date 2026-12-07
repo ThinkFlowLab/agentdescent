@@ -5231,7 +5231,15 @@ def algorithms_run_payload(
     obj["providers_config"] = providers_out
     obj["warnings"] = list(payload.get("warnings") or []) + [
         t for k, t in report if k == "warning"]
-    obj["notes"] = [t for k, t in report if k == "note"]
+    # Plan notes belong in the --json / algorithm_spec object the same way
+    # warnings already do; overwriting with init's report dropped the
+    # algorithm/layout/validity notes human output already prints and
+    # claims "--json lists" (#1368).
+    notes = list(payload.get("notes") or [])
+    for t in (t for k, t in report if k == "note"):
+        if t not in notes:
+            notes.append(t)
+    obj["notes"] = notes
     if ok:
         # #1201: the line a user follows names the preflight and the per-call
         # cap `docs/start.md` documents, at the plan's own upper bound -- the

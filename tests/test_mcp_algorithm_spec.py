@@ -193,3 +193,16 @@ def test_params_object_is_passed_through_not_re_split(tmp_path):
     r = t.algorithm_spec("gepa", str(prompt), str(cases),
                          params={" seed ": 4}, rounds=1, workers=1, **_FLAGS)
     assert r["ok"] is True and r["spec"]["algorithm"]["params"] == {"seed": 4}, r
+
+
+
+def test_algorithm_spec_includes_plan_notes(tmp_path):
+    """MCP algorithm_spec keeps plan notes, same as algorithms run --json (#1368)."""
+    prompt, cases = _prompt_and_cases(tmp_path)
+    r = Tools(None).algorithm_spec(
+        "skillopt", str(prompt), str(cases),
+        out=str(tmp_path / "skillopt.spec.json"), **_FLAGS)
+    assert r["ok"] is True, r
+    assert any("algorithm skillopt: a strict full-held-out gate" in n
+               for n in r["notes"])
+    assert not any(k.startswith("_") for k in r)

@@ -85,12 +85,14 @@ keyless path for those cards.
      commands also ship `/algorithms` (Claude `/agentdescent:algorithms`,
      OpenCode `/agentdescent/algorithms`, Codex `/prompts:algorithms`) for
      list / show / run. To compare methods on the user's
-     own spec, offer `agentdescent tournament <spec> --algorithm default
-     --algorithm NAME` (same budget per arm; the winner is the best mean over
-     seeds, and a tie is reported as a tie). Run its `--dry-run` first and quote
-     the total call estimate before starting. Offer one only when the user asks
-     for a specific method or the artifact clearly fits it; the default recipe
-     for the kind is otherwise the right answer. Never invent a name -- `plan`
+     own spec, tournament is CLI-only: suggest the command to the user
+     rather than looking for a tool (same budget per arm; the winner is the
+     best mean over seeds, and a tie is reported as a tie). Ask them to
+     dry-run first and quote the total call estimate before starting.
+     Without MCP: `agentdescent tournament <spec> --algorithm default
+     --algorithm NAME`; run its `--dry-run` first. Offer one only when the
+     user asks for a specific method or the artifact clearly fits it; the
+     default recipe for the kind is otherwise the right answer. Never invent a name -- `plan`
      rejects it. The spec can carry parameters under
      `algorithm: {name, params}`; explicit `policies` / `evolve` fields in the
      same spec still override the algorithm's defaults. `plan` echoes what was
@@ -436,5 +438,6 @@ agentdescent evolve spec.json --max-calls N --detach
 agentdescent status <run_id>
 agentdescent show   <run_id>
 agentdescent apply  <run_id> --dry-run
+agentdescent tournament <spec> --algorithm default --algorithm NAME --dry-run
 agentdescent safety --archive PATH        # also: portfolio, audit <run_id>, exam
 ```

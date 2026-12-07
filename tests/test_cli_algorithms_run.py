@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from agentdescent import cli
@@ -580,10 +581,28 @@ def _no_frontmatter_library(tmp_path: Path) -> Path:
     return root
 
 
+def _workspace_cli_on_path(tmp_path: Path, monkeypatch) -> Path:
+    """Put a stub ``claude`` on PATH so plan can succeed without a host CLI.
+
+    ``algorithms run`` plans before it returns, and plan hard-refuses a
+    skill_library spec whose worker CLI is not installed (#346). CI has no
+    claude/codex/dsh/opencode, so this row failed there with exit 2 before
+    the evoskill plan notes under test could appear (#1368).
+    """
+    binary = tmp_path / "bin" / "claude"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", str(binary.parent) + os.pathsep + os.environ.get("PATH", ""))
+    return binary
+
+
 def test_algorithms_run_json_lists_every_evoskill_plan_note(
         tmp_path, capsys, monkeypatch):
     """Human '+N more; --json lists every note' is true for evoskill (#1368)."""
     monkeypatch.chdir(tmp_path)
+    _workspace_cli_on_path(tmp_path, monkeypatch)
     lib = _no_frontmatter_library(tmp_path)
     _, cases = _prompt_and_cases(tmp_path)
     out = tmp_path / "evoskill.spec.json"

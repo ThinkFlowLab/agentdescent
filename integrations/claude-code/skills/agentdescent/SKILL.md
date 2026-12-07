@@ -161,12 +161,15 @@ keyless path for those cards.
    beside `--usd-per-call` when a price is known). `--budget` is the older
    dollar bound: it is checked between rounds and can overshoot by a whole
    round.
-   To keep improving across sessions, offer `agentdescent campaign <spec>
-   --sessions N`; it works on a copy, reports the workspace/final target and
-   never touches the live target. Run its `--dry-run` first. A campaign has no
-   run id: install its result with the MCP `apply` tool using `from`=<final_target>
-   and `to`=<target> (dry_run=true first, then after asking without), or the CLI
-   form `agentdescent apply --from <final_target> --to <target> --dry-run`.
+   To keep improving across sessions, campaign is CLI-only: suggest the command to the user
+   rather than looking for a tool; it works on a copy,
+   reports the workspace/final target and never touches the live target.
+   Ask them to dry-run first. A campaign has no run id: install its result
+   with the MCP `apply` tool using `from`=<final_target> and `to`=<target>
+   (dry_run=true first, then after asking without), or the CLI form
+   `agentdescent apply --from <final_target> --to <target> --dry-run`.
+   Without MCP: `agentdescent campaign <spec> --sessions N`; run its
+   `--dry-run` first.
 4. **`start`**. It replies with `host_model_route` when the spec uses
    `host_model` -- report the route it actually got (`sampling`, or a CLI name)
    rather than assuming; only the sampling route dies with this session.
@@ -439,5 +442,6 @@ agentdescent status <run_id>
 agentdescent show   <run_id>
 agentdescent apply  <run_id> --dry-run
 agentdescent tournament <spec> --algorithm default --algorithm NAME --dry-run
+agentdescent campaign <spec> --sessions N --dry-run
 agentdescent safety --archive PATH        # also: portfolio, audit <run_id>, exam
 ```

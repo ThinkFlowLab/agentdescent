@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from agentdescent import cli
@@ -542,3 +543,82 @@ def test_algorithms_run_probe_refusal_keeps_repair_next(
     assert payload["ready"] is False
     assert payload["next"] == repair
     assert "evolve" not in payload["next"]
+
+
+
+def test_algorithms_run_json_keeps_plan_notes(tmp_path, capsys, monkeypatch):
+    """Successful --json keeps plan notes and init's .bak-N note (#1368)."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "skillopt.spec.json"
+    out.write_text('{"edited": 1}\n')
+    assert cli.main([
+        "algorithms", "run", "skillopt", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--json",
+    ]) == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["ok"] is True
+    notes = obj["notes"]
+    assert any("algorithm skillopt: a strict full-held-out gate" in n for n in notes)
+    assert any(f"{out}.bak-0" in n for n in notes)
+    assert not any(k.startswith("_") for k in obj)
+    # plan --json is unchanged and is a subset of algorithms run --json notes.
+    assert cli.main(["plan", str(out), "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert any("algorithm skillopt: a strict full-held-out gate" in n
+               for n in plan["notes"])
+    for n in plan["notes"]:
+        assert n in notes
+
+
+def _no_frontmatter_library(tmp_path: Path) -> Path:
+    root = tmp_path / "lib"
+    for name in ("csv-total", "csv-mean"):
+        skill = root / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"# {name}\nsum the column\n")
+    return root
+
+
+def _workspace_cli_on_path(tmp_path: Path, monkeypatch) -> Path:
+    """Put a stub ``claude`` on PATH so plan can succeed without a host CLI.
+
+    ``algorithms run`` plans before it returns, and plan hard-refuses a
+    skill_library spec whose worker CLI is not installed (#346). CI has no
+    claude/codex/dsh/opencode, so this row failed there with exit 2 before
+    the evoskill plan notes under test could appear (#1368).
+    """
+    binary = tmp_path / "bin" / "claude"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", str(binary.parent) + os.pathsep + os.environ.get("PATH", ""))
+    return binary
+
+
+def test_algorithms_run_json_lists_every_evoskill_plan_note(
+        tmp_path, capsys, monkeypatch):
+    """Human '+N more; --json lists every note' is true for evoskill (#1368)."""
+    monkeypatch.chdir(tmp_path)
+    _workspace_cli_on_path(tmp_path, monkeypatch)
+    lib = _no_frontmatter_library(tmp_path)
+    _, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "evoskill.spec.json"
+    args = [
+        "algorithms", "run", "evoskill", str(lib), str(cases),
+        "--kind", "skill_library",
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--rounds", "1", "--workers", "1", "--out", str(out),
+    ]
+    assert cli.main(args) == 0
+    human = capsys.readouterr()
+    assert "algorithm evoskill: a bounded top-K frontier" in human.out
+    assert "--json lists every note" in human.out
+    assert cli.main(args + ["--json"]) == 0
+    obj = json.loads(capsys.readouterr().out)
+    notes = obj["notes"]
+    assert any("algorithm evoskill: a bounded top-K frontier" in n for n in notes)
+    assert any("layout=LIBRARY" in n for n in notes)
+    assert any("the per-skill SKILL.md gate is off" in n for n in notes)

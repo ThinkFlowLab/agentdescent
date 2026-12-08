@@ -1461,6 +1461,42 @@ def _print_algorithms_run_failed_next(out: str, next_line: str) -> None:
         print(f"next: {next_line}")
 
 
+def _absolutize_starter_paths(spec: Dict[str, Any], *, data_given: bool) -> None:
+    """Make the file paths a starter spec records absolute, in place (#1374).
+
+    Uses the same ``os.path.abspath(os.path.expanduser(...))`` as MCP
+    ``algorithm_spec``. Mirrors :meth:`EvolveSpec.absolutise` on what counts
+    as a path: ``policy_slot``'s ``target`` is a slot name, and a ``text``
+    target is the prompt itself unless it names an existing file. A default
+    ``data.path`` (``eval/cases.jsonl``, the user passed no data) stays as it
+    is, so the ``create eval/cases.jsonl`` hint keeps naming it as before. A
+    ``score.cmd`` grader that names a file (``./grade.sh``) rather than a
+    program on ``PATH`` is absolutized the same way.
+    """
+    def absolute(p: str) -> str:
+        return os.path.abspath(os.path.expanduser(p))
+
+    kind = spec.get("kind")
+    target = spec.get("target")
+    if isinstance(target, str) and kind != "policy_slot":
+        if kind != "text" or os.path.isfile(absolute(target)):
+            spec["target"] = absolute(target)
+    data = spec.get("data")
+    if data_given and isinstance(data, dict) and isinstance(data.get("path"), str):
+        data["path"] = absolute(data["path"])
+    score = spec.get("score")
+    if isinstance(score, dict) and "cmd" in score:
+        cmd = score["cmd"]
+        is_str = isinstance(cmd, str)
+        if not is_str and not isinstance(cmd, (list, tuple)):
+            return
+        argv = shlex.split(cmd) if is_str else list(cmd)
+        if argv and isinstance(argv[0], str) and (
+                os.sep in argv[0] or argv[0].startswith(".")):
+            argv = [absolute(argv[0]), *argv[1:]]
+            score["cmd"] = shlex.join(argv) if is_str else argv
+
+
 def write_starter_spec(
     path: str,
     *,
@@ -1571,6 +1607,13 @@ def write_starter_spec(
         if os.path.isfile(out):
             _preflight_write(_backup_slot(out))
         library_seeded = _write_skill_library_seed(plan)
+    # #1374: the spec must be readable from any directory, like the one MCP
+    # `algorithm_spec` writes (it absolutizes its inputs before this call, so
+    # its output is unchanged) and the copy stored beside a run. Relative
+    # paths a user later writes into a spec by hand are still resolved by
+    # `plan` / `evolve` against their own cwd; only what this writer puts in
+    # the file changes.
+    _absolutize_starter_paths(spec, data_given=data is not None)
     column_notes: List[str] = []
     if spec["kind"] != "policy_slot" and isinstance(spec.get("data"), dict):
         columns, column_notes = detect_data_columns(data)

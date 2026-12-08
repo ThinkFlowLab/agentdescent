@@ -1488,6 +1488,8 @@ def _absolutize_starter_paths(spec: Dict[str, Any], *, data_given: bool) -> None
     if isinstance(score, dict) and "cmd" in score:
         cmd = score["cmd"]
         is_str = isinstance(cmd, str)
+        if not is_str and not isinstance(cmd, (list, tuple)):
+            return
         argv = shlex.split(cmd) if is_str else list(cmd)
         if argv and isinstance(argv[0], str) and (
                 os.sep in argv[0] or argv[0].startswith(".")):

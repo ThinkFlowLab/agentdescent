@@ -4372,9 +4372,21 @@ def cmd_snapshot_apply(a: argparse.Namespace) -> int:
     return 0
 
 
+def _print_status_or_json(st: "runstore.RunStatus", a: argparse.Namespace) -> None:
+    """The one-line status, or under ``--json`` the status object MCP returns.
+
+    ``--json`` is accepted on every verb, but ``cancel`` and ``resume`` printed
+    the human line regardless, so a script reading stdout got no JSON.
+    """
+    if getattr(a, "json", False):
+        _out(st.to_dict(), as_json=True)
+    else:
+        print(_status_line(st))
+
+
 def cmd_cancel(a: argparse.Namespace) -> int:
     st = runstore.cancel(a.run_id, store=a.store)
-    print(_status_line(st))
+    _print_status_or_json(st, a)
     return 0
 
 
@@ -4398,7 +4410,7 @@ def cmd_resume(a: argparse.Namespace) -> int:
     st = runstore.resume(a.run_id, store=a.store, budget_usd=a.budget,
                          usd_per_call=a.usd_per_call,
                          caller_max_calls=getattr(a, "max_calls", None))
-    print(_status_line(st))
+    _print_status_or_json(st, a)
     return 0
 
 

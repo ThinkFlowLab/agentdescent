@@ -268,6 +268,10 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "one, a run whose last failure was a spent quota (`QuotaExhausted`): wait for "
         "that reset, or pass `force=true` to retry now, not `--force`. A "
         "missing-host refusal names `doctor`, not `agentdescent doctor`. "
+        "A call cap the caller gave the run (`start(max_calls=N)`) is kept as a total "
+        "over all its launches: once spent, the resumed run stops before its first "
+        "call and says so; pass `max_calls=M` to continue with a new total cap of M "
+        "(#1375). "
         "Returns the new status."),
     "audit_status": (
         "Read a sparse-audit JSONL: how biased the run's cheap verifier is against ground "
@@ -1800,7 +1804,8 @@ class Tools:
                 st = runstore.launch(rd, budget_usd=budget_usd,
                                      usd_per_call=usd_per_call,
                                      max_calls=applied, max_usd=max_usd,
-                                     env=self._ticket_env(limit, max_calls))
+                                     env=self._ticket_env(limit, max_calls),
+                                     user_max_calls=max_calls)
             except runstore.RunStoreError as e:
                 return {"ok": False, "error": _mcp_gate_wording(str(e)), "run_id": rd.run_id,
                         "dir": rd.path}
@@ -1858,7 +1863,8 @@ class Tools:
 
     def resume(self, run_id: str, budget_usd: Optional[float] = None,
                usd_per_call: Optional[float] = None,
-               force: bool = False) -> Dict[str, Any]:
+               force: bool = False,
+               max_calls: Optional[int] = None) -> Dict[str, Any]:
         try:
             # A resumed run gets the *current* bridge: the session that started
             # it is likely gone, and its address with it.
@@ -1907,14 +1913,24 @@ class Tools:
                     return refused
                 prior = int(before.calls) + int(before.pending_calls)
                 limit, applied, refused = self._ticket_open(
-                    None, None, usd_per_call, prior_calls=prior,
+                    max_calls, None, usd_per_call, prior_calls=prior,
                     registered=run_id in self._ticket_runs, run_id=run_id)
                 if refused is not None:
                     return refused
+                # A Ticket chose `applied` only when the operator ceiling is
+                # what binds it (`source`); then it stays the child's cap, as
+                # before (#1375). Otherwise `applied` is this call's own
+                # `max_calls` (possibly `prior + max_calls` for a registered
+                # run), and the caller's total is what the child enforces.
+                ticket_applied = (applied is not None and limit is not None
+                                  and limit.get("source")
+                                  == runstore.OPERATOR_MAX_CALLS_ENV)
                 st = runstore.resume(
                     run_id, store=self.store, budget_usd=budget_usd,
                     usd_per_call=usd_per_call, max_calls=applied,
-                    env=self._ticket_env(limit, None))
+                    env=self._ticket_env(limit, max_calls),
+                    caller_max_calls=max_calls,
+                    ticket_applied=ticket_applied)
                 # `applied` already carries the ledger when it is bounded; with
                 # no ceiling the ledger is all this run holds.
                 self._ticket_reserve(run_id, applied,
@@ -2555,14 +2571,16 @@ def build_server(store: Optional[str] = None, *, name: str = "agentdescent",
 
     async def resume(run_id: str, ctx, budget_usd: Optional[float] = None,
                      usd_per_call: Optional[float] = None,
-                     force: bool = False) -> Dict[str, Any]:
+                     force: bool = False,
+                     max_calls: Optional[int] = None) -> Dict[str, Any]:
         import asyncio
 
         import anyio.to_thread
 
         attach_bridge(ctx, asyncio.get_running_loop())
         return await anyio.to_thread.run_sync(
-            lambda: t.resume(run_id, budget_usd, usd_per_call, force))
+            lambda: t.resume(run_id, budget_usd, usd_per_call, force,
+                             max_calls))
 
     resume.__annotations__["ctx"] = context_cls
     maybe_tool("resume")(resume)

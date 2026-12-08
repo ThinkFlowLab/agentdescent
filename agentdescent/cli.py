@@ -3033,7 +3033,8 @@ def cmd_evolve(a: argparse.Namespace) -> int:
         rd.update_status(notes=comp.notes)
         st = runstore.launch(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call,
                              max_calls=getattr(a, "max_calls", None),
-                             max_usd=getattr(a, "max_usd", None))
+                             max_usd=getattr(a, "max_usd", None),
+                             user_max_calls=getattr(a, "max_calls", None))
         if not a.json:
             for line in comp.notes:
                 print(f"note: {line}", file=sys.stderr)
@@ -3044,7 +3045,8 @@ def cmd_evolve(a: argparse.Namespace) -> int:
     try:
         result = runstore.execute(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call,
                                   max_calls=getattr(a, "max_calls", None),
-                                  max_usd=getattr(a, "max_usd", None))
+                                  max_usd=getattr(a, "max_usd", None),
+                                  user_max_calls=getattr(a, "max_calls", None))
     except Exception as e:  # noqa: BLE001 - not BaseException: Ctrl-C stays loud
         return _run_failed(a, rd, e)
     st = rd.status()
@@ -4394,7 +4396,8 @@ def cmd_resume(a: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001 - a warning must never block a resume
         pass
     st = runstore.resume(a.run_id, store=a.store, budget_usd=a.budget,
-                         usd_per_call=a.usd_per_call)
+                         usd_per_call=a.usd_per_call,
+                         caller_max_calls=getattr(a, "max_calls", None))
     print(_status_line(st))
     return 0
 
@@ -6795,6 +6798,11 @@ def _register_commands(mount: "_CommandMount", *, with_lab: bool) -> None:
     s.add_argument("--usd-per-call", type=float, dest="usd_per_call")
     s.add_argument("--force", action="store_true",
                    help="resume even when the run failed on a spent provider quota (#926)")
+    s.add_argument("--max-calls", type=int, dest="max_calls", default=None,
+                   help="the run's total model-call cap across all its launches; "
+                        "without it a resume keeps the cap the run was started "
+                        "with, and a cap already spent stops the run before its "
+                        "first call (#1375)")
     s.set_defaults(fn=cmd_resume)
 
     s = sub.add_parser("portfolio",

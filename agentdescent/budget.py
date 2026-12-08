@@ -107,6 +107,10 @@ class CallLimit:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
                                  compare=False)
     _taken: int = field(default=0, init=False, repr=False, compare=False)
+    #: Calls earlier launches of the same run already made, which count against
+    #: ``max_calls`` when the cap is the caller's own total for the run (#1375).
+    #: 0 for a fresh run, and for a cap the operator ceiling or a Ticket chose.
+    prior_calls: int = 0
     #: Names the knob in the refusal when it is not the caller's flag (#1082).
     source: Optional[str] = None
     _stopped: Optional[BudgetStop] = field(default=None, init=False,
@@ -121,9 +125,9 @@ class CallLimit:
         with self._lock:
             n = self._taken + 1
             stop: Optional[BudgetStop] = None
-            if self.max_calls is not None and n > self.max_calls:
-                stop = BudgetStop("max_calls", self._taken, self.max_calls,
-                                  self.source)
+            if self.max_calls is not None and n + self.prior_calls > self.max_calls:
+                stop = BudgetStop("max_calls", self._taken + self.prior_calls,
+                                  self.max_calls, self.source)
             elif self.max_usd is not None and self.usd_per_call:
                 # Tolerance: 3 x 0.01 must not exceed 0.03 through float noise.
                 if n * self.usd_per_call > self.max_usd + 1e-9:
@@ -155,6 +159,20 @@ class CallLimit:
     def detail(self) -> Optional[str]:
         """Why the limit refused, or ``None`` when it never did."""
         return None if self._stopped is None else self._stopped.detail()
+
+    def spent_detail(self) -> Optional[str]:
+        """The call cap and what the run spent against it, refused or not (#1375).
+
+        A resume whose caller cap is already spent stops before its first
+        call, so nothing raised ``BudgetStop`` in that child; the status still
+        has to say the cap is spent.
+        """
+        if self._stopped is not None:
+            return self._stopped.detail()
+        if self.max_calls is None or not self.prior_calls:
+            return None
+        return BudgetStop("max_calls", self.prior_calls + self._taken,
+                          self.max_calls, self.source).detail()
 
 
 @dataclass

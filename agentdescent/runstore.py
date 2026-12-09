@@ -987,9 +987,56 @@ def launch(rd: RunDir, *, budget_usd: Optional[float] = None,
     pid = int(boot.stdout.strip())
     # A relaunch is a new launch: the previous one's stop is not this one's
     # (#1375). The child writes the cap it enforces before its first call.
-    return rd.update_status(state="running", pid=pid, started=time.time(),
-                            finished=None, error=None, stop_reason=None,
-                            stop_detail=None)
+    relaunched: Dict[str, Any] = dict(state="running", pid=pid, started=time.time(),
+                                      finished=None, error=None, stop_reason=None,
+                                      stop_detail=None)
+    if caller_total_max_calls is not None:
+        # The child only gets there after it has booted and composed the spec,
+        # so this reply carried the *previous* launch's denominator:
+        # `resume --max-calls 12` on a run stopped at 6/6 answered
+        # `running calls=6/6` (`--json`: `calls_cap: 6`, `user_max_calls: 12`).
+        # Write the denominator this launch will enforce now, with the same
+        # rule the child applies (#1384).
+        relaunched["calls_cap"] = _resume_enforced_total(
+            rd, int(caller_total_max_calls), max_calls)
+    return rd.update_status(**relaunched)
+
+
+def _spec_call_allowance(rd: RunDir) -> Optional[int]:
+    """The per-launch call cap the run's own spec asks for, or ``None``.
+
+    ``compose`` builds it from ``evolve.max_calls`` (``_limit_from_knobs``).
+    Read defensively: a spec this cannot read leaves the reply as it was.
+    """
+    try:
+        evolve = rd.spec_dict().get("evolve") or {}
+        value = evolve.get("max_calls") if isinstance(evolve, dict) else None
+        if value is None or isinstance(value, bool):
+            return None
+        number = int(value)
+        if number < 0 or number != value:
+            return None
+        return number
+    except Exception:  # noqa: BLE001 - advisory; the child validates the spec
+        return None
+
+
+def _resume_enforced_total(rd: RunDir, caller_total: int,
+                           launch_max_calls: Optional[int]) -> int:
+    """The call cap a resumed launch enforces, as a total over the run (#1375).
+
+    Mirrors ``execute``: the caller's total, lowered to (calls earlier launches
+    made + this launch's per-launch allowance) when this launch has one. The
+    allowance is the run option / operator ceiling / Ticket number that
+    ``launch`` put on the child's argv (already clamped), else the spec's own
+    ``evolve.max_calls``.
+    """
+    allowance = (int(launch_max_calls) if launch_max_calls is not None
+                 else _spec_call_allowance(rd))
+    if allowance is None:
+        return caller_total
+    prior = calls_before_relaunch(rd.status())
+    return min(caller_total, prior + allowance)
 
 
 def calls_before_relaunch(st: RunStatus) -> int:

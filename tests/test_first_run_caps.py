@@ -514,3 +514,44 @@ def test_plan_on_placeholder_spec_names_the_repair(tmp_path, monkeypatch):
     assert code != 0, text
     assert f"next: {want}" in text
     assert f"next: agentdescent plan {spec} --probe" not in text
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_algorithms_run_too_few_cases_next_names_the_cases_file(
+        tmp_path, monkeypatch, as_json):
+    """#1382: too few cases is fixed in the cases file, not in the spec."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AD_TEST_KEY_1382", "x")
+    prompt, cases = _prompt_and_cases(tmp_path)
+    cases.write_text(json.dumps({"prompt": "q", "gold": "a"}) + "\n",
+                     encoding="utf-8")
+    out = tmp_path / "gepa.spec.json"
+    argv = ["algorithms", "run", "gepa", str(prompt), str(cases),
+            "--model", "m", "--base-url", "http://127.0.0.1:9/v1",
+            "--key-env", "AD_TEST_KEY_1382", "--out", str(out)]
+    code, text = _run((["--json"] if as_json else []) + argv)
+    assert code == 2, text
+    want = (f"add cases to {cases} until it has at least 4, then "
+            f"agentdescent plan {out} --probe")
+    if as_json:
+        payload = json.loads(text)
+        assert payload["next"] == want, payload
+        assert not any(k.startswith("_") for k in payload)
+    else:
+        assert f"next: {want}" in text, text
+        assert f"next: fix {out}" not in text
+
+
+def test_algorithms_run_missing_cases_next_names_both_repairs(tmp_path, monkeypatch):
+    """#1382: a missing cases file stays in next next to the placeholder repair."""
+    monkeypatch.chdir(tmp_path)
+    prompt, _ = _prompt_and_cases(tmp_path)
+    missing = tmp_path / "nope.jsonl"
+    out = tmp_path / "gepa.spec.json"
+    code, text = _run(["--json", "algorithms", "run", "gepa", str(prompt),
+                       str(missing), "--out", str(out)])
+    assert code == 2, text
+    nxt = json.loads(text)["next"]
+    assert nxt.startswith(f"create {missing} ("), nxt
+    assert nxt.endswith(f"then agentdescent plan {out} --probe"), nxt
+    assert "fix " + str(out) not in nxt

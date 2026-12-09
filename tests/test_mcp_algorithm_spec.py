@@ -102,9 +102,12 @@ def test_missing_cases_names_the_field_not_a_positional(tmp_path):
     assert "spec" not in r       # no path string masquerading as the spec dict
     assert r["spec_path"].endswith("agentdescent.gepa.spec.json")
     # #1305: the failed path names the MCP plan retry, not a CLI verb.
+    # #1382: and the cases file as the repair, not the spec.
     assert r["next"] == (
-        "fix the written spec, then call plan with that spec and "
-        "probe=true; if that refuses, follow its next and do not start")
+        f"create {tmp_path / 'nope.jsonl'} (one JSON object per line with "
+        "prompt/gold keys, at least 4 lines), then call plan with the written "
+        "spec and probe=true; if that refuses, follow its next and do not start")
+    assert "fix the written spec" not in r["next"]
     assert "agentdescent plan" not in r["next"]
     assert "evolve" not in r["next"]
     assert "call start" not in r["next"]
@@ -116,12 +119,29 @@ def test_failed_plan_next_is_mcp_plan_probe_not_cli(tmp_path):
     r = Tools(None).algorithm_spec("gepa", str(prompt), str(cases), **_FLAGS)
     assert r["ok"] is False and "at least 4 tasks" in r["error"], r
     assert r["spec_path"].endswith("agentdescent.gepa.spec.json")
+    # #1382: too few cases is a cases-file repair, not a spec edit.
     assert r["next"] == (
-        "fix the written spec, then call plan with that spec and "
-        "probe=true; if that refuses, follow its next and do not start")
+        f"add cases to {cases} until it has at least 4, then call plan with "
+        "the written spec and probe=true; if that refuses, follow its next "
+        "and do not start")
+    assert "fix the written spec" not in r["next"]
     assert "agentdescent plan" not in r["next"]
     assert "evolve" not in r["next"]
     assert "call start" not in r["next"]
+
+
+def test_missing_cases_with_placeholders_names_both_repairs(tmp_path, monkeypatch):
+    """#1382: a missing cases file is named even when model/URL are unfilled."""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    prompt, _ = _prompt_and_cases(tmp_path)
+    missing = tmp_path / "nope.jsonl"
+    r = Tools(None).algorithm_spec("gepa", str(prompt), str(missing))
+    assert r["ok"] is False, r
+    if "placeholder" not in json.dumps(r):
+        pytest.skip("no placeholder starter on this machine's provider keys")
+    assert r["next"].startswith(f"create {missing} ("), r["next"]
+    assert "re-call algorithm_spec with `model` and `base_url`" in r["next"]
+    assert "agentdescent plan" not in r["next"]
 
 
 def test_same_object_as_algorithms_run_json(tmp_path, capsys):

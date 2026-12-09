@@ -395,6 +395,24 @@ _OPENCODE_PROVIDER_ERRORS = ("UnknownError", "ProviderModelNotFound",
                              "ModelNotFoundError")
 
 
+def _head_and_tail(text: str, limit: int) -> str:
+    """``text`` capped at ``limit`` chars, keeping both its start and its end.
+
+    A traceback from a ``python -c '<long source>'`` worker echoes the whole
+    source on its second line, so the first ``limit`` chars can be only that
+    source and the final ``SomeError: ...`` line -- the part that says why the
+    worker failed -- is cut off (#1380). Keep a quarter of the budget from the
+    head and the rest from the tail, with a marker where the middle was.
+    """
+    if len(text) <= limit:
+        return text
+    marker = " [...] "
+    room = limit - len(marker)
+    head = room // 4
+    tail = room - head
+    return text[:head] + marker + text[-tail:]
+
+
 def _opencode_provider_hint(command: Sequence[str], output: str, *,
                             isolate: bool, env: Optional[Mapping[str, str]]) -> str:
     """Why an isolated ``opencode`` worker most likely failed, or ``""``.
@@ -480,7 +498,7 @@ class _CliAgent:
             self.usage.record(seconds=time.time() - t0, failed=proc.returncode != 0)
         if proc.returncode != 0:
             full = (proc.stderr or proc.stdout or "").strip()
-            detail = full[:400] or "no output"
+            detail = _head_and_tail(full, 400) or "no output"
             hint = _opencode_provider_hint(self.command, full, isolate=self.isolate,
                                            env=self.env)
             raise AgentError(f"{self.command[0]} exited {proc.returncode}: {detail}{hint}")

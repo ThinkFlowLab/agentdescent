@@ -226,3 +226,18 @@ def test_algorithm_spec_includes_plan_notes(tmp_path):
     assert any("algorithm skillopt: a strict full-held-out gate" in n
                for n in r["notes"])
     assert not any(k.startswith("_") for k in r)
+
+
+def test_call_false_refusal_next_names_the_edit_in_tool_wording(tmp_path):
+    prompt, cases = _prompt_and_cases(tmp_path)
+    r = Tools(None).algorithm_spec(
+        "gepa", str(prompt), str(cases),
+        agent="agentdescent.demo:offline_text_agent")
+    assert r["ok"] is False and "set call=False" in r["error"], r
+    out = r["spec_path"]
+    assert r["next"] == (
+        f'set "call": false on "agent" in {out} '
+        f'({{"agent": {{"ref": "agentdescent.demo:offline_text_agent", '
+        f'"call": false}}}}), then call plan with the written spec and '
+        "probe=true; if that refuses, follow its next and do not start")
+    assert "agentdescent plan" not in r["next"]

@@ -1647,6 +1647,14 @@ class Tools:
                         or "re-run algorithms run with --model" in (nxt or "")))
             elif _is_placeholder_refusal(result):
                 result["next"] = _placeholder_refusal_next()
+            elif isinstance(obj.get("_call_false_repair"), str) \
+                    and obj["_call_false_repair"]:
+                # A ref called as a factory that is the callable itself: the
+                # repair is `"call": false` in the written spec, in tool wording.
+                result["next"] = (
+                    obj["_call_false_repair"] + ", then call plan with the "
+                    "written spec and probe=true; if that refuses, follow its "
+                    "next and do not start")
             elif isinstance(nxt, str) and nxt.startswith("agentdescent plan "):
                 result["next"] = _failed_plan_next()
         if result.get("ok", True) and obj.get("_stage") == "done":

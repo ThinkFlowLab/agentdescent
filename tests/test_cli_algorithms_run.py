@@ -238,7 +238,11 @@ def test_algorithms_run_plan_failure_still_reports_written_spec(tmp_path, capsys
     assert "wrote agentdescent.gepa.spec.json" in captured.out
     assert "does not exist" in captured.err
     assert "check the cases path you passed" in captured.err
-    assert "next: fix agentdescent.gepa.spec.json, then agentdescent plan agentdescent.gepa.spec.json --probe" in captured.out
+    # #1382: the repair is the cases file, then the same preflight.
+    assert (f"next: create {missing} (one JSON object per line with prompt/gold "
+            "keys, at least 4 lines), then agentdescent plan "
+            "agentdescent.gepa.spec.json --probe") in captured.out
+    assert "next: fix agentdescent.gepa.spec.json" not in captured.out
     assert "then agentdescent plan agentdescent.gepa.spec.json\n" not in captured.out
     assert "agentdescent evolve" not in captured.out
     assert (tmp_path / "agentdescent.gepa.spec.json").exists()
@@ -374,7 +378,10 @@ def test_algorithms_run_omitted_cases_tips_third_arg_json(tmp_path, capsys, monk
     assert payload["spec"] == str(out)
     # #694: same keys as the failed-plan shape, and never `evolve` next.
     assert payload["spec_path"] == str(out)
-    assert payload["next"] == f"agentdescent plan {out} --probe"
+    # #1382: the default cases path is what needs creating.
+    assert payload["next"] == (
+        "create eval/cases.jsonl (one JSON object per line with prompt/gold "
+        f"keys, at least 4 lines), then agentdescent plan {out} --probe")
     assert payload["next"] != f"agentdescent plan {out}"
     assert "pass a cases.jsonl as the third argument" in payload["error"]
     assert "does not exist" in payload["error"]
@@ -395,8 +402,11 @@ def test_algorithms_run_failed_plan_json_next_is_plan_not_evolve(
     assert payload["ok"] is False
     assert "at least 4 tasks" in payload["error"]
     assert payload["spec_path"] == str(out)
-    assert payload["next"] == f"agentdescent plan {out} --probe"
-    assert payload["next"] != f"agentdescent plan {out}"
+    # #1382: too few cases is fixed in the cases file, not the spec.
+    assert payload["next"] == (
+        f"add cases to {cases} until it has at least 4, then "
+        f"agentdescent plan {out} --probe")
+    assert "evolve" not in payload["next"]
     assert out.exists()
 
 
@@ -412,7 +422,9 @@ def test_algorithms_run_failed_plan_plain_next_is_plan(tmp_path, capsys, monkeyp
     captured = capsys.readouterr()
     assert f"wrote {out}" in captured.out
     assert "at least 4 tasks" in captured.err
-    assert f"next: fix {out}, then agentdescent plan {out} --probe" in captured.out
+    assert (f"next: add cases to {cases} until it has at least 4, then "
+            f"agentdescent plan {out} --probe") in captured.out
+    assert f"next: fix {out}" not in captured.out
     assert f"then agentdescent plan {out}\n" not in captured.out
     assert "agentdescent evolve" not in captured.out
 

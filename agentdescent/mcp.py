@@ -511,6 +511,20 @@ def _placeholder_refusal_next() -> str:
     )
 
 
+def _data_repair_next(data_step: str, *, placeholder: bool = False) -> str:
+    """Host-facing ``next`` when ``algorithm_spec``'s plan refused the cases file (#1382).
+
+    The written spec is fine; the cases file needs rows or needs to exist.
+    With unfilled placeholders too, hosts re-call this tool with ``model``
+    and ``base_url`` instead of planning.
+    """
+    if placeholder:
+        return (f"{data_step}, then re-call algorithm_spec with `model` and "
+                "`base_url` (never guess those) and do not start")
+    return (f"{data_step}, then call plan with the written spec and "
+            "probe=true; if that refuses, follow its next and do not start")
+
+
 def _is_placeholder_refusal(result: Dict[str, Any]) -> bool:
     """True when the ``algorithm_spec`` failure is still-unfilled placeholders (#1319)."""
     err = result.get("error")
@@ -1624,7 +1638,14 @@ class Tools:
         # planning.
         if not result.get("ok", True):
             nxt = result.get("next")
-            if _is_placeholder_refusal(result):
+            data_step = obj.get("_data_repair")
+            if isinstance(data_step, str) and data_step:
+                # #1382: the cases file is what needs fixing, not the spec.
+                result["next"] = _data_repair_next(
+                    data_step, placeholder=bool(
+                        _is_placeholder_refusal(result)
+                        or "re-run algorithms run with --model" in (nxt or "")))
+            elif _is_placeholder_refusal(result):
                 result["next"] = _placeholder_refusal_next()
             elif isinstance(nxt, str) and nxt.startswith("agentdescent plan "):
                 result["next"] = _failed_plan_next()

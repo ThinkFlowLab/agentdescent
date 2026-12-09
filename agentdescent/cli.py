@@ -1442,8 +1442,37 @@ def _model_url_repair_next(out: str) -> str:
             f"placeholders in {out}, then agentdescent plan {out} --probe")
 
 
+def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
+    """The cases-file repair when plan refused the data, not the spec (#1382).
+
+    A missing ``data.path`` or fewer than four tasks is fixed in the cases
+    file; nothing in the written spec is wrong. ``None`` for any other refusal.
+    """
+    err = error or ""
+    data = spec.get("data") if isinstance(spec, dict) else None
+    path = data.get("path") if isinstance(data, dict) else None
+    where = path if isinstance(path, str) and path else "the cases file"
+    if "data.path" in err and "does not exist" in err:
+        return (f"create {where} (one JSON object per line with prompt/gold "
+                f"keys, at least {_MIN_TASKS_FOR_SPLIT} lines)")
+    if _MIN_TASKS_MSG in err:
+        return f"add cases to {where} until it has at least {_MIN_TASKS_FOR_SPLIT}"
+    return None
+
+
 def _failed_plan_retry_line(out: str, spec: Dict[str, Any], error: str = "") -> str:
-    """``next`` after ``algorithms run`` wrote a spec that plan refused (#694, #1299, #1360)."""
+    """``next`` after ``algorithms run`` wrote a spec that plan refused (#694, #1299, #1360).
+
+    A data refusal names the cases-file repair first, never ``fix <spec>``
+    (#1382); unfilled placeholders on top of it are named as well.
+    """
+    data_step = _data_repair_step(spec, error)
+    if data_step:
+        if _needs_model_url_repair(spec, error):
+            return (f"{data_step}, and re-run algorithms run with --model / "
+                    f"--base-url or fill the placeholders in {out}, then "
+                    f"agentdescent plan {out} --probe")
+        return f"{data_step}, then agentdescent plan {out} --probe"
     if _needs_model_url_repair(spec, error):
         return _model_url_repair_next(out)
     return f"agentdescent plan {out} --probe"
@@ -5280,6 +5309,7 @@ def algorithms_run_payload(
         # kept here too: a failed plan is the usual reason to re-run (#749).
         return {"ok": False, "error": err, "spec": out, "spec_path": out,
                 "next": _failed_plan_retry_line(out, _spec, err),
+                "_data_repair": _data_repair_step(_spec, err),
                 "warnings": [t for k, t in report if k == "warning"],
                 "notes": [t for k, t in report if k == "note"],
                 "_stage": "plan", "_report": report}
@@ -5308,6 +5338,8 @@ def algorithms_run_payload(
     else:
         obj["next"] = _failed_plan_retry_line(
             out, spec.to_dict(), payload.get("error") or "")
+        obj["_data_repair"] = _data_repair_step(
+            spec.to_dict(), payload.get("error") or "")
     obj["_stage"] = "done"
     obj["_report"] = report
     obj["_plan"] = payload

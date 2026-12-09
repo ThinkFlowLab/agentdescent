@@ -1460,12 +1460,48 @@ def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
     return None
 
 
+#: Tail of the ``Ref`` resolution error when a ``module:attribute`` ref was
+#: called as a factory but the attribute is the callable itself (workspec).
+_CALL_FALSE_HINT = "set call=False if the attribute is already the callable"
+
+
+def _call_false_repair_step(out: str, spec: Dict[str, Any],
+                            error: str = "") -> Optional[str]:
+    """The ``"call": false`` repair when plan refused a ref called as a factory.
+
+    ``algorithms run --agent agentdescent.demo:offline_text_agent`` writes
+    ``{"ref": ...}`` with the default ``call: true``; plan then fails with
+    ``calling it with [] failed (... missing 1 required positional argument)``
+    and says ``set call=False``, but the generic retry only said ``fix <spec>``
+    (human) or ``plan <spec> --probe`` (``--json``), which fails again. The
+    starter writers cannot express ``call: false``, so the repair is an edit of
+    the written spec. ``None`` for any other refusal.
+    """
+    err = error or ""
+    if _CALL_FALSE_HINT not in err:
+        return None
+    field = "agent"
+    for name in ("agent", "reflect", "score"):
+        if re.search(rf"(?:^|[\s;]){name}: '", err):
+            field = name
+            break
+    block = spec.get(field) if isinstance(spec, dict) else None
+    ref = block.get("ref") if isinstance(block, dict) else block
+    if isinstance(ref, str) and ref:
+        example = '{"' + field + '": {"ref": "' + ref + '", "call": false}}'
+        return f'set "call": false on "{field}" in {out} ({example})'
+    return f'set "call": false on the "{field}" ref in {out}'
+
+
 def _failed_plan_retry_line(out: str, spec: Dict[str, Any], error: str = "") -> str:
     """``next`` after ``algorithms run`` wrote a spec that plan refused (#694, #1299, #1360).
 
     A data refusal names the cases-file repair first, never ``fix <spec>``
     (#1382); unfilled placeholders on top of it are named as well.
     """
+    call_step = _call_false_repair_step(out, spec, error)
+    if call_step:
+        return call_step + f", then agentdescent plan {out} --probe"
     data_step = _data_repair_step(spec, error)
     if data_step:
         if _needs_model_url_repair(spec, error):
@@ -5310,6 +5346,7 @@ def algorithms_run_payload(
         return {"ok": False, "error": err, "spec": out, "spec_path": out,
                 "next": _failed_plan_retry_line(out, _spec, err),
                 "_data_repair": _data_repair_step(_spec, err),
+                "_call_false_repair": _call_false_repair_step(out, _spec, err),
                 "warnings": [t for k, t in report if k == "warning"],
                 "notes": [t for k, t in report if k == "note"],
                 "_stage": "plan", "_report": report}
@@ -5340,6 +5377,8 @@ def algorithms_run_payload(
             out, spec.to_dict(), payload.get("error") or "")
         obj["_data_repair"] = _data_repair_step(
             spec.to_dict(), payload.get("error") or "")
+        obj["_call_false_repair"] = _call_false_repair_step(
+            out, spec.to_dict(), payload.get("error") or "")
     obj["_stage"] = "done"
     obj["_report"] = report
     obj["_plan"] = payload

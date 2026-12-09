@@ -634,3 +634,28 @@ def test_algorithms_run_json_lists_every_evoskill_plan_note(
     assert any("algorithm evoskill: a bounded top-K frontier" in n for n in notes)
     assert any("layout=LIBRARY" in n for n in notes)
     assert any("the per-skill SKILL.md gate is off" in n for n in notes)
+
+
+def test_algorithms_run_call_false_refusal_names_the_call_false_edit(
+        tmp_path, capsys, monkeypatch):
+    # A `module:attribute` ref that is the callable itself (the offline text
+    # agent) is written with the default call: true; plan refuses it and says
+    # "set call=False". `next` must name that edit of the written spec, in
+    # human and --json output alike, not a bare `plan --probe` that fails again.
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "spec.json"
+    argv = ["algorithms", "run", "gepa", str(prompt), str(cases),
+            "--agent", "agentdescent.demo:offline_text_agent", "--out", str(out)]
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    expected = (f'set "call": false on "agent" in {out} '
+                f'({{"agent": {{"ref": "agentdescent.demo:offline_text_agent", '
+                f'"call": false}}}}), then agentdescent plan {out} --probe')
+    assert f"next: {expected}" in captured.out
+    assert f"next: fix {out}" not in captured.out
+    assert cli.main(["--json", *argv]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["next"] == expected
+    assert not any(k.startswith("_") for k in payload)

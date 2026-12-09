@@ -176,3 +176,54 @@ def test_an_uncapped_run_resumes_uncapped_and_writes_no_new_keys(tmp_path):
     runstore.execute(rd)
     payload = rd.status().to_dict()
     assert "user_max_calls" not in payload, payload
+
+
+def test_the_resume_reply_shows_the_cap_this_launch_enforces(tmp_path):
+    """The reply of `resume` used to keep the previous launch's `calls_cap`,
+    so `resume --max-calls 5` on a run stopped at 2/2 answered `calls=2/2`
+    while `user_max_calls` was 5 (#1384)."""
+    rd = _started(tmp_path, 2)
+    st = runstore.resume(rd.run_id, store=str(tmp_path / "runs"),
+                         caller_max_calls=5)
+    assert (st.calls, st.calls_cap, st.user_max_calls) == (2, 5, 5), st
+    after = _wait(rd)
+    assert (after.calls, after.calls_cap) == (5, 5), after
+
+    # Lowered: the reply names the new, smaller total too.
+    st = runstore.resume(rd.run_id, store=str(tmp_path / "runs"),
+                         caller_max_calls=4)
+    assert (st.calls_cap, st.user_max_calls) == (4, 4), st
+    _wait(rd)
+
+
+def test_the_resume_reply_counts_the_spec_cap_as_a_per_launch_allowance(tmp_path):
+    spec = _spec(max_calls=3).to_dict()
+    rd = runstore.create(spec, store=str(tmp_path / "runs"))
+    runstore.execute(rd, max_calls=2, user_max_calls=2)
+    assert _calls() == 2
+    st = runstore.resume(rd.run_id, store=str(tmp_path / "runs"),
+                         caller_max_calls=20)
+    # 2 earlier calls + the spec's 3 per launch.
+    assert (st.calls_cap, st.user_max_calls) == (5, 20), st
+    after = _wait(rd)
+    assert (after.calls, after.calls_cap) == (5, 5), after
+
+
+def test_the_resume_reply_counts_the_operator_ceiling_per_launch(tmp_path, monkeypatch):
+    rd = _started(tmp_path, 2)
+    monkeypatch.setenv("AGENTDESCENT_MAX_CALLS", "3")
+    st = runstore.resume(rd.run_id, store=str(tmp_path / "runs"),
+                         caller_max_calls=20)
+    # 2 earlier calls + a ceiling of 3 for this launch.
+    assert (st.calls_cap, st.user_max_calls) == (5, 20), st
+    after = _wait(rd)
+    assert (after.calls, after.calls_cap) == (5, 5), after
+
+
+def test_an_uncapped_resume_reply_writes_no_calls_cap(tmp_path):
+    rd = runstore.create(_spec(rounds=1).to_dict(), store=str(tmp_path / "runs"))
+    runstore.execute(rd)
+    st = runstore.resume(rd.run_id, store=str(tmp_path / "runs"))
+    assert st.calls_cap is None, st
+    assert "calls_cap" not in st.to_dict(), st.to_dict()
+    _wait(rd)

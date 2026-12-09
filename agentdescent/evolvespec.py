@@ -1342,7 +1342,9 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
                 "agent: kind='text' needs a plain Completion "
                 "(openai_compatible / host_model / claude), not a WorkspaceAgent "
                 f"({type(agent).__name__}); {WORKSPACE_AGENT_REFS} are file-editing "
-                "agents and cost a whole agent session per case")
+                "agents and cost a whole agent session per case; for a free offline "
+                "rehearsal of kind 'text' use agentdescent.demo:offline_text_agent / "
+                "offline_text_reflector")
         if "{skill}" not in spec.template or "{prompt}" not in spec.template:
             raise SpecError("template must contain {skill} and {prompt}")
         template = spec.template

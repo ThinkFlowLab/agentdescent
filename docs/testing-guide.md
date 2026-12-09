@@ -98,10 +98,19 @@ agentdescent apply <run_id>            # writes it, keeping a backup
 pointing at `agentdescent.demo:offline_agent` — a subprocess that reads the
 skill off disk — so anything less than the output above exits 1 and names the
 run directory to open. `apply` without `--dry-run` leaves a backup at
-`csv-total.bak-0`. To rehearse *your own* spec against the same free pair,
-point its `agent` and `reflect` at `agentdescent.demo:offline_agent` and
-`{"ref": "agentdescent.demo:offline_reflector", "call": false}` — both are
-public and inside the ref allowlist.
+`csv-total.bak-0`. To rehearse *your own* spec against a free pair,
+point its `agent` and `reflect` at the offline pair that `agentdescent demo
+--dir` writes for **that spec's kind**. `agentdescent demo` writes a different
+pair per kind, and the `skill_dir` pair does not run on the other two: on
+`kind='text'` `plan` refuses it, and on `skill_library` the run fails. All of
+these refs are public and inside the ref allowlist.
+
+| kind | `agent` | `reflect` |
+|---|---|---|
+| `skill_dir` (default demo) | `agentdescent.demo:offline_agent` | `{"ref": "agentdescent.demo:offline_reflector", "call": false}` |
+| `text` (`demo --kind text`, also `--algorithm gepa` / `ace` / `dgm` / `rrsi` / `skillopt`) | `{"ref": "agentdescent.demo:offline_text_agent", "call": false}` | `{"ref": "agentdescent.demo:offline_text_reflector", "call": false}` |
+| `skill_library` (`demo --kind skill_library`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_library_reflector", "call": false}` |
+| `skill_library` (`demo --algorithm evoskill`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_evoskill_reflector", "call": false}` |
 
 ### What `doctor` reports
 

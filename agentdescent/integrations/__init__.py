@@ -293,7 +293,8 @@ def _dsh_env_expression() -> str:
             "}).filter(([, v]) => v != null))'")
 
 
-def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
+def dsh_patch_block(launcher: Optional[List[str]] = None,
+                    hooks_path: Optional[str] = None) -> str:
     """The two ``cordis.patch.yml`` rows: the MCP server and the hooks bridge.
 
     Wrapped in ``- insert:`` because a dsh patch file **overrides existing rows
@@ -318,8 +319,16 @@ def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
     the offending object as ``"env":{}``, because JSON.stringify drops the
     undefined values that are the actual problem.) Reproduced and fixed against
     dsh 0.1.2-rc.1 with no provider keys in the environment.
+
+    ``hooks_path`` is the ``hooks.json`` this install wrote. The hooks bridge
+    opens ``configPath`` with a plain ``readFileSync``, which does not expand
+    ``~``, so the row carries the absolute path (#1388). When omitted, the
+    default dsh root is used (``$DSH_HOME`` or ``~/.dsh``), made absolute.
     """
     launcher = launcher or [MCP_COMMAND]
+    if hooks_path is None:
+        hooks_path = os.path.abspath(os.path.join(_dsh_root(os.path.expanduser("~"), True),
+                                                 "skills", "agentdescent", "hooks.json"))
     env = "          " + _dsh_env_expression()
     return (
         "# `insert` adds rows; a bare row would be read as an override by id.\n"
@@ -338,7 +347,7 @@ def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
         "    - id: hooks-agentdescent\n"
         "      name: '@deepseek-ai/dsh-hooks-claude-code'\n"
         "      config:\n"
-        "        configPath: ~/.dsh/skills/agentdescent/hooks.json\n"
+        f"        configPath: {json.dumps(hooks_path, ensure_ascii=False)}\n"
     )
 
 
@@ -348,7 +357,9 @@ def install_dsh(home: str, w: _Writer) -> None:
     w.write(os.path.join(skill_dir, "SKILL.md"), skill_text())
     w.write(os.path.join(skill_dir, "hooks.json"), hooks_text(w.launcher))
     w.sync_block(os.path.join(dsh_home, "cordis.patch.yml"),
-                 DSH_BLOCK_START, DSH_BLOCK_END, dsh_patch_block(w.launcher),
+                 DSH_BLOCK_START, DSH_BLOCK_END,
+                 dsh_patch_block(w.launcher,
+                                 os.path.abspath(os.path.join(skill_dir, "hooks.json"))),
                  what="mcp-client + hooks entries")
     w.note(f"forwarded into the MCP server env (dsh scrubs the rest): "
            f"{', '.join(FORWARDED_ENV)}")

@@ -112,6 +112,13 @@ these refs are public and inside the ref allowlist.
 | `skill_library` (`demo --kind skill_library`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_library_reflector", "call": false}` |
 | `skill_library` (`demo --algorithm evoskill`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_evoskill_reflector", "call": false}` |
 
+The offline reflectors in the `skill_dir` and `skill_library` kind rows answer
+in the tree `<EDITS>` protocol, but `evolve spec.json --algorithm evoskill`
+(and `plan --algorithm evoskill`) does not swap the reflector for you, so for
+an evoskill rehearsal use the `demo --algorithm evoskill` row
+(`offline_evoskill_reflector`, with `"batch_size": 1`); `plan` warns when
+evoskill is paired with an `<EDITS>` reflector (#1389).
+
 ### What `doctor` reports
 
 Lists which agent CLIs are on `PATH`, which provider keys are set (every key

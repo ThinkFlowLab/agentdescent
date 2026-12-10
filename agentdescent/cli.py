@@ -2302,6 +2302,13 @@ _EDITS_OFFLINE_REFLECTORS = (
     "agentdescent.demo:offline_reflector",
 )
 _EVOSKILL_OFFLINE_REFLECTOR = "agentdescent.demo:offline_evoskill_reflector"
+#: The demo ``<EDITS>`` offline reflector per tree kind (agent_dir has no demo
+#: fixture of its own; it uses the skill_dir tree protocol).
+_TREE_EDITS_DEMO_REFLECTORS = {
+    "skill_dir": "agentdescent.demo:offline_reflector",
+    "skill_library": "agentdescent.demo:offline_library_reflector",
+    "agent_dir": "agentdescent.demo:offline_reflector",
+}
 
 
 def _spec_ref(block: Any) -> Optional[str]:
@@ -2338,7 +2345,7 @@ def _evoskill_edits_reflector_warning(spec: EvolveSpec) -> Optional[str]:
     --algorithm`` does not.
     """
     if _spec_algorithm_name(spec) != "evoskill":
-        return None
+        return _evoskill_reflector_edits_engine_warning(spec)
     ref = _spec_ref(spec.reflect if spec.reflect is not None else spec.agent)
     if ref not in _EDITS_OFFLINE_REFLECTORS:
         return None
@@ -2347,6 +2354,37 @@ def _evoskill_edits_reflector_warning(spec: EvolveSpec) -> Optional[str]:
             "as an induced skill. For a free offline rehearsal use "
             f'{{"ref": "{_EVOSKILL_OFFLINE_REFLECTOR}", "call": false}} and '
             '"batch_size": 1 (as `agentdescent demo --algorithm evoskill` writes).')
+
+
+def _evoskill_reflector_edits_engine_warning(spec: EvolveSpec) -> Optional[str]:
+    """Warn when the demo evoskill offline reflector meets a non-evoskill engine.
+
+    The reverse of #1389: a spec that ``demo --algorithm evoskill`` wrote pairs
+    ``offline_evoskill_reflector`` with evoskill. Running that spec under the
+    default engine or ``archive_selection`` (``evolve --algorithm
+    archive_selection``, or after dropping ``algorithm``) hands the tree
+    ``<EDITS>`` parser a ``create <name>`` line or a bare SKILL.md, which it
+    drops as no proposal: every round has ``considered: 0`` and the run ends
+    at the seed reward with exit 0.
+    """
+    kind = getattr(spec, "kind", None)
+    if kind not in _TREE_EDITS_DEMO_REFLECTORS:
+        # kind=text reads one-sentence rules, and the evoskill reflector's
+        # SKILL.md reply still commits there (measured 0.000 -> 1.000).
+        return None
+    ref = _spec_ref(spec.reflect if spec.reflect is not None else spec.agent)
+    if ref != _EVOSKILL_OFFLINE_REFLECTOR:
+        return None
+    algo = _spec_algorithm_name(spec)
+    engine = f"algorithm {algo}" if algo else "the default engine"
+    rehearsal = f"of {algo}" if algo else "without evoskill"
+    edits_ref = _TREE_EDITS_DEMO_REFLECTORS[kind]
+    return (f"reflect {ref} speaks evoskill's Proposer/Generator protocol, but "
+            f"{engine} reads tree <EDITS> replies, so its reply is dropped "
+            "as no proposal and the run ends at the seed reward. For a free "
+            f'offline rehearsal {rehearsal} use {{"ref": "{edits_ref}", "call": false}} '
+            "(as `agentdescent demo` writes for this kind), or run it with "
+            "evoskill.")
 
 
 def _unusable_refs(spec: EvolveSpec) -> List[str]:

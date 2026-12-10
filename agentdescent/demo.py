@@ -91,10 +91,12 @@ _TEXT_SEED = "COLUMN: id\n"
 #: to learn which column to total and which scale to apply.
 _AGENT_SRC = (
     "import csv,os,re,sys;"
-    f"p=os.path.join('.claude','skills','{DEMO_SKILL}','references','rules.md');"
-    "t=open(p).read() if os.path.exists(p) else '';"
-    "m=re.search(r'COLUMN:\\s*(\\w+)',t);"
-    "col=m.group(1) if m else 'id';"
+    f"d=os.path.join('.claude','skills','{DEMO_SKILL}','references');"
+    "fs=sorted(os.listdir(d)) if os.path.isdir(d) else [];"
+    "learned=[f for f in fs if f.endswith('.md') and f!='rules.md'];"
+    "rd=lambda fs:''.join(open(os.path.join(d,f)).read()+'\\n' for f in fs if f.endswith('.md'));"
+    "m=re.findall(r'COLUMN:\\s*(\\w+)',rd(learned)) or re.findall(r'COLUMN:\\s*(\\w+)',rd(fs));"
+    "col=m[-1] if m else 'id';"
     "rows=list(csv.DictReader(open('data.csv')));"
     "print(sum(int(r[col]) for r in rows) if rows and col in rows[0] else 'unknown')"
 )

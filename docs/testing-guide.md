@@ -119,6 +119,14 @@ an evoskill rehearsal use the `demo --algorithm evoskill` row
 (`offline_evoskill_reflector`, with `"batch_size": 1`); `plan` warns when
 evoskill is paired with an `<EDITS>` reflector (#1389).
 
+The reverse also holds: a spec that `demo --algorithm evoskill` wrote carries
+`offline_evoskill_reflector`, and running it under the default engine or
+`archive_selection` (`evolve spec.json --algorithm archive_selection`, or
+after removing `algorithm`) drops that reflector's reply as no proposal, so
+every round considers nothing and the run ends at the seed reward with exit 0.
+For those engines use the kind's `<EDITS>` row; `plan` warns about this
+pairing too.
+
 ### What `doctor` reports
 
 Lists which agent CLIs are on `PATH`, which provider keys are set (every key

@@ -324,6 +324,45 @@ def test_demo_kind_skill_library_with_evoskill(tmp_path, monkeypatch):
     assert spec["algorithm"]["name"] == "evoskill"
 
 
+def test_demo_kind_skill_dir_with_evoskill_reads_the_induced_reference(tmp_path, monkeypatch):
+    # evoskill on kind=skill_dir (SINGLE_SKILL) writes induced rules to
+    # references/<slug>.md and leaves references/rules.md as seeded
+    # (`COLUMN: id`). The skill_dir offline agent read only rules.md, so
+    # `demo --kind skill_dir --algorithm evoskill` ended 0.000 -> 0.000, exit 1.
+    monkeypatch.setenv("AGENTDESCENT_HOME", str(tmp_path / "home"))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = cli.main(["--store", str(tmp_path / "runs"), "demo",
+                         "--dir", str(tmp_path / "work"),
+                         "--kind", "skill_dir", "--algorithm", "evoskill"])
+    out = buf.getvalue()
+    assert code == 0, out
+    assert "held-out reward: 0.000 -> 1.000" in out, out
+    spec = json.loads((tmp_path / "work" / "spec.json").read_text())
+    assert spec["kind"] == "skill_dir"
+    assert spec["algorithm"]["name"] == "evoskill"
+
+
+def test_the_offline_agent_prefers_an_evoskill_induced_reference(tmp_path):
+    from agentdescent import Task
+    from agentdescent.filetree import load_tree
+    from agentdescent.runners import tree_runner
+    from agentdescent.treestrategy import FileTree
+
+    demo.build(str(tmp_path))
+    tree = load_tree(str(tmp_path / demo.DEMO_SKILL))
+    run = tree_runner(demo.offline_agent(), layout="claude_skill",
+                      name=demo.DEMO_SKILL, prompt_template="{prompt}")
+    task = Task(id="t", prompt="What is the total?",
+                meta={"gold": "30", "fixtures": {"data.csv": "id,amount\n1,10\n2,20\n"}})
+    induced = dict(tree, **{"references/column-amount.md":
+                            "# column-amount\n\n- COLUMN: amount\n"})
+    assert run(FileTree(induced).render(induced), task) == "30"
+    # a learned reference without a COLUMN line falls back to rules.md
+    silent = dict(tree, **{"references/notes.md": "# notes\n"})
+    assert run(FileTree(silent).render(silent), task) == "3"
+
+
 def test_offline_evoskill_reflector_speaks_both_roles():
     proposer = demo.offline_evoskill_reflector(
         "You are the Skill Proposer.\nFailures:\n[0] Q: What is the total of "

@@ -2297,6 +2297,58 @@ def _propose_fail_rounds_text(spec: EvolveSpec) -> str:
     return {1: "one round", 2: "two rounds"}.get(n, f"{n} rounds")
 
 
+_EDITS_OFFLINE_REFLECTORS = (
+    "agentdescent.demo:offline_library_reflector",
+    "agentdescent.demo:offline_reflector",
+)
+_EVOSKILL_OFFLINE_REFLECTOR = "agentdescent.demo:offline_evoskill_reflector"
+
+
+def _spec_ref(block: Any) -> Optional[str]:
+    if isinstance(block, Mapping):
+        ref = block.get("ref")
+    elif isinstance(block, str):
+        ref = block
+    else:
+        ref = None
+    return ref if isinstance(ref, str) else None
+
+
+def _spec_algorithm_name(spec: EvolveSpec) -> Optional[str]:
+    raw = spec.algorithm
+    name = raw.get("name") if isinstance(raw, Mapping) else raw
+    if not isinstance(name, str):
+        return None
+    from . import algorithms
+
+    try:
+        return algorithms.get(name).name
+    except algorithms.AlgorithmError:
+        return name
+
+
+def _evoskill_edits_reflector_warning(spec: EvolveSpec) -> Optional[str]:
+    """Warn when evoskill is paired with a demo ``<EDITS>`` offline reflector (#1389).
+
+    The demo's ``skill_dir`` / ``skill_library`` offline reflectors answer in the
+    tree ``<EDITS>`` protocol, while evoskill's Proposer/Generator expects
+    ``create <name>`` and a SKILL.md body. The run still exits 0, but stores the
+    raw ``<EDITS>`` blob as an induced skill; ``demo --algorithm evoskill`` swaps
+    in ``offline_evoskill_reflector`` and ``batch_size: 1``, ``evolve
+    --algorithm`` does not.
+    """
+    if _spec_algorithm_name(spec) != "evoskill":
+        return None
+    ref = _spec_ref(spec.reflect if spec.reflect is not None else spec.agent)
+    if ref not in _EDITS_OFFLINE_REFLECTORS:
+        return None
+    return (f"reflect {ref} speaks the <EDITS> protocol; evoskill expects its "
+            "Proposer/Generator protocol, so the raw <EDITS> reply can be stored "
+            "as an induced skill. For a free offline rehearsal use "
+            f'{{"ref": "{_EVOSKILL_OFFLINE_REFLECTOR}", "call": false}} and '
+            '"batch_size": 1 (as `agentdescent demo --algorithm evoskill` writes).')
+
+
 def _unusable_refs(spec: EvolveSpec) -> List[str]:
     """Warnings for agents this machine cannot actually run.
 
@@ -2410,6 +2462,9 @@ def _unusable_refs(spec: EvolveSpec) -> List[str]:
                     f"{field}: `{ref}` is on PATH but a worker runs isolated, so an "
                     f'interactive login does not carry over. Set "isolate": false '
                     f"to use the signed-in CLI -- {remedy}")
+    mismatch = _evoskill_edits_reflector_warning(spec)
+    if mismatch and mismatch not in out:
+        out.append(mismatch)
     return out
 
 

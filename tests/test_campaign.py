@@ -173,3 +173,19 @@ def test_estimate_refuses_an_inline_text_target(tmp_path):
     spec.target = "not a file"
     with pytest.raises(ValueError, match="inline"):
         estimate_campaign(spec, sessions=2)
+
+
+def test_campaign_algorithm_keeps_the_specs_params_when_it_is_the_same_algorithm(tmp_path):
+    import agentdescent.campaign as campaign
+
+    spec = _dir_spec(str(tmp_path),
+                     algorithm={"name": "evoskill", "params": {"batch_size": 1}})
+    same = campaign._arm(spec, str(spec.target), index=0, algorithm="evoskill",
+                         rounds=None)
+    assert same.algorithm == {"name": "evoskill", "params": {"batch_size": 1}}
+    other = campaign._arm(spec, str(spec.target), index=0,
+                          algorithm="archive_selection", rounds=None)
+    assert other.algorithm == "archive_selection"
+    kept = campaign._arm(spec, str(spec.target), index=0, algorithm=None,
+                         rounds=None)
+    assert kept.algorithm == {"name": "evoskill", "params": {"batch_size": 1}}

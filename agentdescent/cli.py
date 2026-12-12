@@ -4060,13 +4060,14 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 notes, source)
     if install_to and dest:
         dest = _skill_dir_install_dest(run_id, dest, store=store)
+    host_install = bool(install_to and dest and not source)
     if not run_id:
         raise runstore.RunStoreError(
             "apply needs a run_id, or --from PATH --to/--install-to PATH"
             if cli_flags
             else "apply needs a run_id, or from PATH and to/install_to PATH")
     return (apply_payload(run_id, to=dest, store=store, dry_run=dry_run, backup=backup,
-                          check_write=check_write),
+                          check_write=check_write, host_install=host_install),
             notes, f"run {run_id}")
 
 
@@ -4144,9 +4145,42 @@ def _refuse_dest_link(top: str, path: str) -> None:
             "another --to")
 
 
+def _without_run_spec(result: Any, spec: EvolveSpec) -> Any:
+    """Drop the run's own ``spec.json`` from a ``skill_library`` tree bound for a host (#1405).
+
+    ``demo --kind skill_library --dir D`` keeps its spec at ``D/spec.json``, and
+    ``D`` is the library target, so the loader reads that spec as a library
+    file. Applying back to ``D`` leaves it where it was, but
+    ``--install-to <host>`` copied it into the host skills root
+    (``~/.codex/skills/spec.json``), next to the evolved skills, carrying the
+    demo directory's local absolute paths. Only a top-level ``spec.json`` whose
+    JSON names this run's own ``target`` is dropped; any other file stays.
+    """
+    import dataclasses
+
+    text = result.state.get("spec.json") if isinstance(result.state, dict) else None
+    if spec.kind != "skill_library" or not isinstance(text, str):
+        return result
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return result
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return result
+
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+    if _norm(obj["target"]) != _norm(str(spec.target)):
+        return result
+    state = {k: v for k, v in result.state.items() if k != "spec.json"}
+    return dataclasses.replace(result, state=state)
+
+
 def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str] = None,
                   dry_run: bool = False, backup: bool = True,
-                  check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                  check_write: Optional[Callable[[str, str], Any]] = None,
+                  host_install: bool = False) -> Dict[str, Any]:
     run_id = resolve_run_id(run_id, store=store) or run_id
     rd = runstore.get(run_id, store=store)
     result = rd.result()
@@ -4202,6 +4236,8 @@ def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str]
         return {"written": [dest], "unchanged": [], "backup": saved, "noop": False,
                 "dest": dest}
     _refuse_dest_link(dest, dest)
+    if host_install:
+        result = _without_run_spec(result, spec)
     # `_write_to`'s plan has no way to say "dest did not exist", so a deleted
     # target came back as an ordinary `written`/`backup: []`/`noop: false` and
     # read like an in-place update; a recreated root is also the one case with

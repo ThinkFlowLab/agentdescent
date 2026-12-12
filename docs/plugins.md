@@ -364,6 +364,8 @@ For `kind: skill_library`, install the evolved tree into a host skills root with
 
 For `kind: skill_dir`, whose tree keys are relative to the skill directory, `--install-to` (a host name or a path) writes into `<skills root>/<skill>/`, where `<skill>` is the target directory's name; `--to <dir>` still writes the skill's contents straight into `<dir>` (#1406).
 
+For `kind: skill_library`, `--install-to` leaves out a top-level `spec.json` that is the run's own spec (as `demo --kind skill_library --dir D` keeps at `D/spec.json`), so the host skills root receives only skill folders; plain `apply <run_id>` back to the target and `--to <dir>` still see the whole tree (#1405).
+
 If a local path with the same name exists in the working directory (for example `./codex`), path semantics win with a note on `stderr` — pass `./codex` to force a cwd path unconditionally. The staging directory printed for `grok-bot` is only a suggestion; any `--to` directory works. MCP `apply(install_to=..., home=...)` resolves identically.
 
 The other fields:

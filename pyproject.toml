@@ -43,6 +43,12 @@ mcp = ["mcp>=1.2; python_version >= '3.10'"]
 # SDK only when a host constructs `OtlpExporter`; without this extra the package
 # imports and runs unchanged, and the bridge reports the install line it needs.
 otel = ["opentelemetry-sdk>=1.24", "opentelemetry-exporter-otlp-proto-http>=1.24"]
+# The opt-in Floo sandbox provider (`agentdescent.sandbox_floo`) imports the
+# floo-sandbox SDK only when a FlooProvider is constructed. The marker is
+# load-bearing for the same reason as `mcp` above: the SDK requires >=3.10,
+# and without it `pip install "agentdescent[floo]"` installs nothing on 3.9
+# instead of the package plus a provider that says why it cannot serve.
+floo = ["floo-sandbox>=0.2; python_version >= '3.10'"]
 
 [project.scripts]
 agentdescent = "agentdescent.cli:main"

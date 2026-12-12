@@ -4001,6 +4001,35 @@ def _operator_write_guard() -> Optional[Callable[[str, str], Any]]:
     return check_write
 
 
+def _skill_dir_install_dest(run_id: Optional[str], dest: str, *,
+                           store: Optional[str] = None) -> str:
+    """Put a ``skill_dir`` run under its own name inside an ``--install-to`` root (#1406).
+
+    ``--install-to`` names a host skills root, and a host finds a skill as
+    ``<skills root>/<name>/SKILL.md``. A ``skill_library`` tree's keys already
+    start with ``<skill>/``, but a ``skill_dir`` tree's keys are relative to the
+    skill directory itself (``SKILL.md``, ``references/...``), so writing them
+    under the root put ``SKILL.md`` at ``<skills root>/SKILL.md``, where no host
+    looks for it, and a second skill_dir install overwrote the first. Append the
+    target directory's basename for that kind only. ``--to`` keeps writing the
+    skill's contents into the directory the user named. A run that cannot be
+    read is left alone so ``apply_payload`` reports it as before.
+    """
+    if not run_id:
+        return dest
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return dest
+    if spec.kind != "skill_dir":
+        return dest
+    name = os.path.basename(os.path.normpath(os.path.expanduser(str(spec.target))))
+    if not name or name in (os.curdir, os.pardir, os.sep):
+        return dest
+    return os.path.join(dest, name)
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -4029,6 +4058,8 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
         return (apply_from_payload(source, to=dest, dry_run=dry_run, backup=backup,
                                    check_write=check_write),
                 notes, source)
+    if install_to and dest:
+        dest = _skill_dir_install_dest(run_id, dest, store=store)
     if not run_id:
         raise runstore.RunStoreError(
             "apply needs a run_id, or --from PATH --to/--install-to PATH"

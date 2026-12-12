@@ -4030,6 +4030,55 @@ def _skill_dir_install_dest(run_id: Optional[str], dest: str, *,
     return os.path.join(dest, name)
 
 
+def _top_level_spec_kind(src: str) -> Optional[str]:
+    """``kind`` of a top-level ``spec.json`` that is an AgentDescent spec, else None."""
+    path = os.path.join(src, "spec.json")
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return None
+    kind = obj.get("kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _from_host_install(source: str, dest: str) -> Tuple[str, Tuple[str, ...]]:
+    """Apply the host-install rules of ``apply <run_id> --install-to`` to ``--from`` (#1409).
+
+    ``campaign`` keeps no run id, so its result is installed with
+    ``apply --from <artifact>``. That branch returned before the
+    ``--install-to`` adjustments for stored runs: a ``skill_dir`` artifact was
+    written flat into the host skills root (#1406), and a ``skill_library``
+    artifact copied the library's own top-level ``spec.json`` (#1405) and its
+    ``cases.jsonl`` eval data next to the skills. ``--from`` has no stored
+    spec, so the artifact directory is classified from its contents: a root
+    ``SKILL.md`` is one skill (``skill_dir``); otherwise a top-level
+    ``spec.json`` naming ``kind: skill_library``, or no root ``SKILL.md`` with
+    at least two ``*/SKILL.md`` children, is a library. Anything else is left
+    as it was.
+    """
+    src = os.path.abspath(os.path.expanduser(source))
+    if os.path.islink(src) or not os.path.isdir(src):
+        return dest, ()
+    spec_kind = _top_level_spec_kind(src)
+    if os.path.isfile(os.path.join(src, "SKILL.md")):
+        name = os.path.basename(os.path.normpath(src))
+        if not name or name in (os.curdir, os.pardir, os.sep):
+            return dest, ()
+        return os.path.join(dest, name), ()
+    if spec_kind == "skill_library" or (
+            spec_kind is None and count_library_skills(src) >= 2):
+        skip = ["cases.jsonl"]
+        if spec_kind == "skill_library":
+            skip.append("spec.json")
+        return dest, tuple(skip)
+    return dest, ()
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -4055,8 +4104,11 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 "--from needs --to/--install-to PATH (where to install the artifact)"
                 if cli_flags
                 else "from needs to/install_to PATH (where to install the artifact)")
+        skip_top: Tuple[str, ...] = ()
+        if install_to:
+            dest, skip_top = _from_host_install(source, dest)
         return (apply_from_payload(source, to=dest, dry_run=dry_run, backup=backup,
-                                   check_write=check_write),
+                                   check_write=check_write, skip_top=skip_top),
                 notes, source)
     if install_to and dest:
         dest = _skill_dir_install_dest(run_id, dest, store=store)
@@ -4284,7 +4336,8 @@ def _backup_slot(dest: str) -> str:
 
 def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                        backup: bool = True,
-                       check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                       check_write: Optional[Callable[[str, str], Any]] = None,
+                       skip_top: Sequence[str] = ()) -> Dict[str, Any]:
     """Install an artifact that lives on disk, not in the run store (#533).
 
     ``agentdescent campaign`` leaves its best artifact in a workspace copy and
@@ -4432,6 +4485,8 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
             return False
 
     planned = _files(src, refuse_symlinks=True)
+    if skip_top:
+        planned = [rel for rel in planned if rel not in skip_top]
     unchanged = [rel for rel in planned
                  if _same(os.path.join(src, rel), os.path.join(dest, rel))]
     changed = [rel for rel in planned if rel not in set(unchanged)]

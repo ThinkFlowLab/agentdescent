@@ -368,6 +368,8 @@ For `kind: skill_library`, `--install-to` leaves out a top-level `spec.json` tha
 
 Both rules also apply to `apply --from <dir> --install-to <host-or-skills-root>` (and MCP `apply(from=..., install_to=...)`), which is how a `campaign` result is installed; a `skill_library` directory is also installed without a top-level `cases.jsonl`. `--from <dir> --to <dir>` copies the directory as it is (#1409).
 
+`--install-to` is for skill trees: a run that evolved a single text artifact (`kind: text`), and a text file given to `apply --from <file>`, are refused with `--install-to <host-or-skills-root>` (and MCP `apply(install_to=...)`), whether or not the skills root exists yet, because the text would otherwise be written as a file at the skills root path. Write a text artifact with `--to FILE` (#1411).
+
 If a local path with the same name exists in the working directory (for example `./codex`), path semantics win with a note on `stderr` — pass `./codex` to force a cwd path unconditionally. The staging directory printed for `grok-bot` is only a suggestion; any `--to` directory works. MCP `apply(install_to=..., home=...)` resolves identically.
 
 The other fields:

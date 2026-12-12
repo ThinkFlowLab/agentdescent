@@ -4079,6 +4079,43 @@ def _from_host_install(source: str, dest: str) -> Tuple[str, Tuple[str, ...]]:
     return dest, ()
 
 
+def _refuse_text_host_install(install_to: str, what: str, *,
+                             cli_flags: bool) -> None:
+    """Refuse a single text artifact bound for an ``--install-to`` root (#1411).
+
+    ``--install-to`` names a host skills root (a directory of skills). A text
+    artifact is one file, so when the skills root did not exist yet the text
+    writer created it as a regular file (``~/.codex/skills`` holding the
+    prompt), and every later skill install into that host failed with "is a
+    file, not a directory". When the root already existed as a directory the
+    text-destination refusal fired, so the outcome depended on whether the host
+    had been used. Refuse either way, before anything is written.
+    """
+    if cli_flags:
+        raise runstore.RunStoreError(
+            f"{what} a single text artifact, and --install-to {install_to!r} "
+            "names a host skills root, which holds skill directories, not a "
+            "text file; pass --to FILE to write it to a file, or read it with "
+            "`show`")
+    raise runstore.RunStoreError(
+        f"{what} a single text artifact, and install_to {install_to!r} "
+        "names a host skills root, which holds skill directories, not a "
+        "text file; pass to=FILE to write it to a file, or read it with show")
+
+
+def _run_is_text_artifact(run_id: Optional[str], *,
+                          store: Optional[str] = None) -> Optional[str]:
+    """The resolved id when ``run_id`` names a run whose result is one text file."""
+    if not run_id:
+        return None
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return None
+    return rid if spec.kind in ("text", "policy_slot") else None
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -4104,6 +4141,13 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 "--from needs --to/--install-to PATH (where to install the artifact)"
                 if cli_flags
                 else "from needs to/install_to PATH (where to install the artifact)")
+        if install_to:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked source keeps apply_from_payload's own refusal.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
         skip_top: Tuple[str, ...] = ()
         if install_to:
             dest, skip_top = _from_host_install(source, dest)
@@ -4111,6 +4155,12 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                                    check_write=check_write, skip_top=skip_top),
                 notes, source)
     if install_to and dest:
+        text_rid = _run_is_text_artifact(run_id, store=store)
+        if text_rid:
+            _refuse_text_host_install(
+                install_to,
+                f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                cli_flags=cli_flags)
         dest = _skill_dir_install_dest(run_id, dest, store=store)
     host_install = bool(install_to and dest and not source)
     if not run_id:

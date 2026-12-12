@@ -127,6 +127,11 @@ every round considers nothing and the run ends at the seed reward with exit 0.
 For those engines use the kind's `<EDITS>` row; `plan` warns about this
 pairing too.
 
+`tournament` and `campaign` warn about both pairings as well, once per arm
+whose effective algorithm mismatches the spec's demo reflector (prefixed
+`arm <name>:` in a tournament), on stderr in the human, `--json` and
+`--dry-run` forms (#1403).
+
 ### What `doctor` reports
 
 Lists which agent CLIs are on `PATH`, which provider keys are set (every key

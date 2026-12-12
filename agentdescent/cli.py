@@ -3136,6 +3136,27 @@ def _warn_unusable(spec: EvolveSpec) -> None:
         print(f"warning: {line}", file=sys.stderr)
 
 
+def _warn_arm_reflector_mismatch(arms: List[Tuple[Optional[str], EvolveSpec]]) -> None:
+    """Warn on stderr when an arm's effective algorithm mismatches the demo reflector.
+
+    `plan` / `evolve` warn about the evoskill / <EDITS> demo reflector pairings
+    (#1389, #1394), but `tournament` and `campaign` run the same spec under
+    named algorithms and printed nothing, so an arm could score 0.000 because
+    of the pairing with no explanation (#1403). Each arm is checked with the
+    algorithm it actually runs. A named arm is prefixed `arm <name>:`; stderr
+    keeps `--json` stdout parseable.
+    """
+    seen = set()
+    for name, arm in arms:
+        line = _evoskill_edits_reflector_warning(arm)
+        if not line:
+            continue
+        text = f"arm {name}: {line}" if name else line
+        if text in seen:
+            continue
+        seen.add(text)
+        print(f"warning: {text}", file=sys.stderr)
+
 def _warn_budget_round(comp, budget_usd: Optional[float],
                        usd_per_call: Optional[float]) -> Optional[str]:
     """Print the seed+one-round budget overshoot warning (#764); return it.
@@ -5656,6 +5677,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         if a.dry_run:
             est = estimate_campaign(spec, sessions=a.sessions,
                                     rounds=a.rounds, algorithm=a.algorithm)
+            from .campaign import _arm as _campaign_arm
+            _warn_arm_reflector_mismatch([(
+                None, _campaign_arm(spec, str(spec.target), index=0,
+                                    algorithm=a.algorithm, rounds=a.rounds))])
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -5670,6 +5695,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
             workdir=a.workdir, keep_ledgers=a.keep_ledgers)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    from .campaign import _arm as _campaign_arm
+    _warn_arm_reflector_mismatch([(
+        None, _campaign_arm(spec, str(spec.target), index=0,
+                            algorithm=a.algorithm, rounds=a.rounds))])
     # The campaign keeps no run id, so the way back to the user's file is
     # `apply --from` (#533). Print it ready to copy, dry-run first.
     original = os.path.abspath(os.path.expanduser(str(spec.target)))
@@ -5700,6 +5729,17 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         print(f"  rm -rf {shlex.quote(report.workspace)}   when you are done")
     return 0 if report.stopped_reason != "error" else 1
 
+
+def _warn_tournament_arms(spec: EvolveSpec, a: argparse.Namespace) -> None:
+    from .tournament import _arm_spec
+
+    names = list(dict.fromkeys(str(name) for name in a.algorithm))
+    _warn_arm_reflector_mismatch([
+        (name, _arm_spec(spec, name, 0, rounds=a.rounds,
+                         max_seconds=a.max_seconds))
+        for name in names])
+
+
 def cmd_tournament(a: argparse.Namespace) -> int:
     """``agentdescent tournament`` -- run one spec under several algorithms."""
     from .tournament import estimate_tournament, run_tournament
@@ -5710,6 +5750,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             est = estimate_tournament(
                 spec, a.algorithm, seeds=a.seed or [0], rounds=a.rounds,
                 max_seconds=a.max_seconds)
+            _warn_tournament_arms(spec, a)
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -5725,6 +5766,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             keep_repos=a.keep)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    _warn_tournament_arms(spec, a)
     if a.json:
         _out(report.to_dict(), as_json=True)
         return 0 if report.winner is not None else 1

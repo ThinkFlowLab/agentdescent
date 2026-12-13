@@ -58,7 +58,7 @@ from .agents import Completion, Usage, WorkspaceAgent
 from .aggregator import AggregatorConfig
 from .evolution import (MIN_HELD_OUT, EvolutionResult, SeededAppendRules, SingleSlot, Task, evolve,
                         held_out_size, reflector, small_held_out_message, tasks_from)
-from .filetree import TreeSpec, load_tree
+from .filetree import TreeError, TreeSpec, load_tree
 from .fusion import reflective_merge
 from .governance import HARNESS_BLAST_RADIUS, SKILL_BLAST_RADIUS
 from .policies import Policies
@@ -1411,8 +1411,31 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
                         **(ov.agg_config if ov else {})}
         cfg = build_agg_config(spec, **agg_defaults)
+        # The spec has no `max_file_bytes` field, so the per-file cap a spec
+        # loads under follows the trust region it runs with: a file up to
+        # `agg_config.trust_region_chars` can be loaded and changed, and a
+        # larger one could never be changed. The Python `TreeSpec` default
+        # (28_000) stays for library callers; it had grown smaller than the
+        # shipped plugin skill, which `plan` then refused (#1413).
+        tspec = replace(tspec, max_file_bytes=max(tspec.max_file_bytes,
+                                                  cfg.trust_region_chars))
         tspec.validate_against(cfg.trust_region_chars)
-        tree = load_tree(path, tspec)
+        try:
+            tree = load_tree(path, tspec)
+        except TreeError as e:
+            msg = str(e)
+            if "max_file_bytes=" in msg:
+                msg = msg.replace(
+                    "Add them to TreeSpec(exclude=...) to declare them outside the "
+                    "artifact, or raise max_file_bytes.",
+                    "A spec cannot set the per-file cap directly: the file is over "
+                    f"`agg_config.trust_region_chars` ({cfg.trust_region_chars:,}), so "
+                    "no diff touching it could be accepted either. Raise "
+                    "`agg_config.trust_region_chars` in the spec above the file's "
+                    "size, or split the file / move it out of the target "
+                    "(TreeSpec(exclude=...) is Python-only).")
+                raise SpecError(msg) from e
+            raise
         frozen = list(spec.frozen)
         if spec.kind == "agent_code" and not frozen:
             frozen = ["tests/**", "conftest.py"]

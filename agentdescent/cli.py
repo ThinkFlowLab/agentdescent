@@ -430,6 +430,62 @@ def guess_kind(path: str) -> str:
     return "skill_dir"
 
 
+def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
+    """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
+
+    ``init``, ``algorithms run`` and MCP ``algorithm_spec`` used to pick
+    ``claude_code`` only when ``.claude-plugin/`` exists and ``dsh`` otherwise,
+    so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode bundle
+    (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
+    for ``dsh``. The layout is read from the markers each host uses:
+
+    - ``.claude-plugin/`` -> ``claude_code``
+    - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
+    - ``config.toml`` or ``.codex/`` -> ``codex``
+    - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
+      ``skill/`` directory -> ``opencode``
+
+    With no marker the host stays ``dsh``, as before. When markers name more
+    than one host, or none is found, the note says so and names the ``host``
+    field, so the guess is not silent.
+    """
+    p = os.path.expanduser(path)
+    found: List[str] = []
+    if os.path.exists(os.path.join(p, ".claude-plugin")):
+        found.append("claude_code")
+    dsh_pkg = False
+    if os.path.isfile(os.path.join(p, "package.json")):
+        try:
+            with open(os.path.join(p, "package.json"), encoding="utf-8") as fh:
+                pkg = json.load(fh)
+            dsh_pkg = isinstance(pkg, dict) and "dsh" in pkg
+        except (OSError, ValueError):
+            dsh_pkg = False
+    if os.path.exists(os.path.join(p, "cordis.patch.yml")) or dsh_pkg:
+        found.append("dsh")
+    if (os.path.isfile(os.path.join(p, "config.toml"))
+            or os.path.exists(os.path.join(p, ".codex"))):
+        found.append("codex")
+    if (os.path.isfile(os.path.join(p, "opencode.jsonc"))
+            or os.path.isfile(os.path.join(p, "opencode.json"))
+            or os.path.exists(os.path.join(p, ".opencode")) or os.path.isdir(os.path.join(p, "skill"))):
+        found.append("opencode")
+    hosts = "`dsh`, `claude_code`, `codex` or `opencode`"
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return "dsh", (
+            f"kind=plugin: no host layout marker found under {path} "
+            "(.claude-plugin/, cordis.patch.yml or a package.json with `dsh`, "
+            "config.toml or .codex/, opencode.json(c), .opencode/ or skill/); "
+            f'wrote "host": "dsh" -- set `host` to {hosts} if that is wrong')
+    host = found[0]
+    return host, (
+        f"kind=plugin: {path} has layout markers of more than one host "
+        f"({', '.join(found)}); wrote \"host\": \"{host}\" -- set `host` to "
+        f"{hosts} if that is wrong")
+
+
 def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] = None,
                  agent: Optional[str] = None,
                  agent_explicit: bool = False, model: Optional[str] = None,
@@ -481,8 +537,7 @@ def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] =
         spec["entrypoint"] = ["python", "main.py"]
         spec["reflect"] = dict(llm)
     if kind == "plugin":
-        spec["host"] = ("claude_code" if os.path.exists(os.path.join(p, ".claude-plugin"))
-                        else "dsh")
+        spec["host"] = detect_plugin_host(p)[0]
         spec["reflect"] = dict(llm)
     if kind == "policy_slot":
         # `target` is a slot, not a path, and `data` holds refs rather than rows
@@ -1729,6 +1784,10 @@ def write_starter_spec(
                        f"the previous copy is saved as {backup}"))
     for line in column_notes:
         report.append(("note", line))
+    if spec["kind"] == "plugin":
+        host_note = detect_plugin_host(path)[1]
+        if host_note:
+            report.append(("warning", host_note))
     if spec["kind"] == "text":
         from .evolvespec import looks_like_path_target
         if looks_like_path_target(path) and not os.path.isfile(os.path.expanduser(path)):

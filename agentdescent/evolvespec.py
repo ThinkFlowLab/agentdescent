@@ -65,6 +65,7 @@ from .policies import Policies
 from .rewards import SCORERS, command_scorer, scorer
 from .runners import code_runner, gated_reward, tree_runner
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
+                        nested_skill_folders, nested_skill_note,
                         parse_skill_frontmatter, skill_names_in_library,
                         validate_skill_library, validate_skill_tree)
 from .staleness import get_policy
@@ -1449,7 +1450,17 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         validators: List[Any] = []
         if spec.kind == "skill_dir" and spec.validate_skill:
             initial_errors = validate_skill_tree(tree)
-            if initial_errors:
+            nested = (nested_skill_folders(p for p, body in tree.items()
+                                           if body is not None)
+                      if initial_errors == ["missing-skill-md"] else [])
+            if nested:
+                # No root SKILL.md, but skills sit below it (a host skills root,
+                # a host root, the Grok Bot scaffold): "fix the frontmatter"
+                # points at a frontmatter that does not exist (#1417).
+                notes.append(
+                    nested_skill_note(str(spec.target), nested)
+                    + "; the SKILL.md structural gate is off for this run")
+            elif initial_errors:
                 notes.append(
                     "kind='skill_dir': the initial tree is not a valid Agent Skill "
                     f"({', '.join(initial_errors)}), so the SKILL.md structural gate "

@@ -486,6 +486,42 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
         f"{hosts} if that is wrong")
 
 
+def skill_dir_below_root_note(path: str) -> Optional[str]:
+    """A warning when a ``skill_dir`` target holds its skills below its root.
+
+    ``guess_kind`` leaves a directory with no root ``SKILL.md`` and fewer than
+    two ``*/SKILL.md`` children as ``skill_dir``, so a host skills root that
+    holds only the installed ``agentdescent`` skill, a host root (``.codex``,
+    the OpenCode config dir, ``.claude``) or the Grok Bot scaffold is written
+    as ``skill_dir``. ``plan`` then says ``ok`` and only notes that the tree is
+    not a valid Agent Skill, telling the user to fix a frontmatter that is not
+    there. Name the skill directory to point at instead. ``None`` when the
+    target is not such a directory.
+    """
+    from .skillspec import skills_below_root
+
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or os.path.exists(os.path.join(root, "SKILL.md")):
+        return None
+    tree: Dict[str, Optional[str]] = {}
+    try:
+        for name in os.listdir(root):
+            if os.path.isfile(os.path.join(root, name, "SKILL.md")):
+                tree[f"{name}/SKILL.md"] = ""
+            if name in ("skills", "skill") and os.path.isdir(os.path.join(root, name)):
+                for sub in os.listdir(os.path.join(root, name)):
+                    if os.path.isfile(os.path.join(root, name, sub, "SKILL.md")):
+                        tree[f"{name}/{sub}/SKILL.md"] = ""
+    except OSError:
+        return None
+    below = skills_below_root(tree)
+    if not below:
+        return None
+    from .evolvespec import skills_below_note
+    note = skills_below_note(os.path.abspath(root), below)
+    return note.replace("kind='skill_dir': ", "kind=skill_dir: ", 1)
+
+
 def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] = None,
                  agent: Optional[str] = None,
                  agent_explicit: bool = False, model: Optional[str] = None,
@@ -1788,6 +1824,10 @@ def write_starter_spec(
         host_note = detect_plugin_host(path)[1]
         if host_note:
             report.append(("warning", host_note))
+    if spec["kind"] == "skill_dir":
+        below_note = skill_dir_below_root_note(path)
+        if below_note:
+            report.append(("warning", below_note))
     if spec["kind"] == "text":
         from .evolvespec import looks_like_path_target
         if looks_like_path_target(path) and not os.path.isfile(os.path.expanduser(path)):

@@ -37,6 +37,7 @@ __all__ = [
     "validate_skill_tree",
     "validate_skill_library",
     "skill_names_in_library",
+    "skills_below_root",
 ]
 
 SKILL_FILE = "SKILL.md"
@@ -349,3 +350,34 @@ class SkillLibraryValidator:
 
     def __repr__(self) -> str:
         return "SkillLibraryValidator()"
+
+
+#: Host skill containers that ``install`` writes and a host root holds:
+#: ``skills/`` (Claude Code plugin, Codex, dsh, the Grok Bot scaffold) and the
+#: singular ``skill/`` (OpenCode).
+_SKILL_CONTAINERS = ("skills", "skill")
+
+
+def skills_below_root(tree: Mapping[str, Optional[str]]) -> List[str]:
+    """Skill folders a ``skill_dir`` target holds below its root, as relative dirs.
+
+    Only meaningful when the tree has no root ``SKILL.md``: a direct
+    ``<name>/SKILL.md`` (a host skills root holding one skill, which
+    ``guess_kind`` leaves ``skill_dir``) or ``skills/<name>/SKILL.md`` /
+    ``skill/<name>/SKILL.md`` (a host root or the Grok Bot scaffold). Such a
+    target is staged as one skill, so the nested skill is not where a host
+    loads it and the structural gate is off.
+    """
+    if tree.get(SKILL_FILE) is not None:
+        return []
+    found: Set[str] = set()
+    for p, body in tree.items():
+        if not p or body is None:
+            continue
+        parts = p.split("/")
+        if len(parts) == 2 and parts[1] == SKILL_FILE:
+            found.add(parts[0])
+        elif (len(parts) == 3 and parts[0] in _SKILL_CONTAINERS
+              and parts[2] == SKILL_FILE):
+            found.add(parts[0] + "/" + parts[1])
+    return sorted(found)

@@ -66,7 +66,8 @@ from .rewards import SCORERS, command_scorer, scorer
 from .runners import code_runner, gated_reward, tree_runner
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
                         parse_skill_frontmatter, skill_names_in_library,
-                        validate_skill_library, validate_skill_tree)
+                        skills_below_root, validate_skill_library,
+                        validate_skill_tree)
 from .staleness import get_policy
 from .treestrategy import FileTree, tree_reflector
 from .workspec import DEFAULT_ALLOWED_PREFIXES, Ref, RefError
@@ -1281,6 +1282,33 @@ def _json_knobs(params: Mapping[str, Any]) -> List[str]:
     return out
 
 
+def skills_below_note(target: str, below: Sequence[str]) -> str:
+    """The ``skill_dir`` note for a target whose skills sit below its root."""
+    root = target.rstrip("/\\") or target
+    shown = ", ".join(repr(b) for b in below[:3])
+    if len(below) > 3:
+        shown += f", and {len(below) - 3} more"
+    note = ("kind='skill_dir': the target has no SKILL.md at its root but holds "
+            f"{'a skill' if len(below) == 1 else 'skills'} below it ({shown}), so it "
+            "is staged as one skill and the SKILL.md structural gate is off; ")
+    if len(below) == 1:
+        note += (f"to evolve that skill, point `target` at "
+                 f"{os.path.join(root, below[0])!r} instead")
+    else:
+        tops = {b.split("/", 1)[0] for b in below}
+        if all("/" in b for b in below) and len(tops) == 1:
+            container = os.path.join(root, tops.pop())
+            note += (f"to evolve them as a library, point `target` at {container!r} "
+                     "with kind='skill_library'; to evolve one, point `target` at "
+                     f"that skill's directory (for example "
+                     f"{os.path.join(root, below[0])!r})")
+        else:
+            note += ("to evolve them as a library, set kind='skill_library'; to "
+                     "evolve one, point `target` at that skill's directory "
+                     f"(for example {os.path.join(root, below[0])!r})")
+    return note + "."
+
+
 def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
             on_round: Optional[Callable] = None, repo_path: Optional[str] = None,
             workspace_root: Optional[str] = None, sandbox_pool: Any = None,
@@ -1449,7 +1477,13 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         validators: List[Any] = []
         if spec.kind == "skill_dir" and spec.validate_skill:
             initial_errors = validate_skill_tree(tree)
-            if initial_errors:
+            below = skills_below_root(tree) if "missing-skill-md" in initial_errors else []
+            if below:
+                # No root SKILL.md, but skills sit below it: the target is a
+                # skills root or a host root / scaffold, not a skill whose
+                # frontmatter needs fixing. Name the skill to point at instead.
+                notes.append(skills_below_note(str(spec.target), below))
+            elif initial_errors:
                 notes.append(
                     "kind='skill_dir': the initial tree is not a valid Agent Skill "
                     f"({', '.join(initial_errors)}), so the SKILL.md structural gate "

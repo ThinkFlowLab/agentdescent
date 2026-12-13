@@ -754,6 +754,12 @@ a Claude Code plugin directory, a Codex skills-plus-config bundle — is one lev
 up from a skill, and `kind: plugin` evolves it. The AgentDescent plugins this
 page installs are themselves valid targets.
 
+A spec loads a tree file up to the run's `agg_config.trust_region_chars`
+(32,000 by default), so the shipped `SKILL.md` (over the library default of
+28,000 bytes per file) plans as a `kind: plugin` or `kind: skill_dir` target.
+A file over that cap is refused with a message naming
+`agg_config.trust_region_chars` (#1413).
+
 ```json
 {"kind": "plugin", "host": "claude_code", "target": "./my-plugin",
  "data": {"path": "eval/plugin-cases.jsonl"}, "score": "contains",

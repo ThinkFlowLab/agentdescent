@@ -89,8 +89,10 @@ def test_text_from_symlink_keeps_symlink_refusal_on_grok_bot(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("kind,expected", [
-    ("skill_dir", ["/SKILL.md"]),
-    ("skill_library", ["/csv-total/SKILL.md", "/date-parse/SKILL.md"]),
+    # #1425: every file of the skill(s), not only SKILL.md.
+    ("skill_dir", ["/SKILL.md", "/references/rules.md"]),
+    ("skill_library", ["/csv-total/SKILL.md", "/csv-total/references/rules.md",
+                       "/date-parse/SKILL.md", "/date-parse/references/rules.md"]),
 ])
 def test_skill_runs_keep_grok_bot_hint(tmp_path, capsys, kind, expected):
     _, rid = _demo(tmp_path, capsys, kind, "--kind", kind)

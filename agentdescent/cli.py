@@ -4035,6 +4035,27 @@ def resolve_apply_dest(to: Optional[str], install_to: Optional[str], *,
     return resolved_install if install_to else to
 
 
+def _grok_bot_skill_files(rels) -> List[str]:
+    """Every file of the skill(s) a grok-bot user-skill hint should list (#1425).
+
+    The hint used to list only ``SKILL.md`` files, so a ``skill_dir`` whose
+    learned change lives in ``references/rules.md`` (or an evoskill-induced
+    ``references/<slug>.md``) was saved to Grok Bot without what it learned.
+    List all files, except a library's own top-level ``spec.json`` /
+    ``cases.jsonl``, which a host install does not treat as skill files
+    (#1405, #1409). ``.git`` / ``__pycache__`` entries are left out.
+    """
+    out = []
+    for rel in rels:
+        parts = rel.replace(os.sep, "/").split("/")
+        if any(p in (".git", "__pycache__") for p in parts):
+            continue
+        if len(parts) == 1 and parts[0] in ("spec.json", "cases.jsonl"):
+            continue
+        out.append(rel)
+    return sorted(out)
+
+
 def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                             source: Optional[str] = None,
                             store: Optional[str] = None,
@@ -4058,6 +4079,7 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             paths = [src]
         else:
             rels: List[str] = []
+            found: List[str] = []
             for dirpath, dirnames, filenames in os.walk(src):
                 dirnames[:] = sorted(
                     d for d in dirnames
@@ -4065,8 +4087,15 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                     and not os.path.islink(os.path.join(dirpath, d)))
                 for fname in sorted(filenames):
                     full = os.path.join(dirpath, fname)
-                    if fname == "SKILL.md" and not os.path.islink(full):
-                        rels.append(os.path.relpath(full, src))
+                    if os.path.islink(full):
+                        continue
+                    rel = os.path.relpath(full, src)
+                    found.append(rel)
+                    if fname == "SKILL.md":
+                        rels.append(rel)
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(found)
             paths = [os.path.join(src, rel) for rel in sorted(rels)] or [src]
         return "\n".join([
             f"grok-bot does not allow direct writes ({user_dir} is read-only). "
@@ -4085,7 +4114,10 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             rels = sorted(
                 k for k in result.state
                 if k == "SKILL.md" or k.endswith("/SKILL.md"))
-            if not rels:
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(result.state)
+            else:
                 rels = sorted(result.state)
             stage_target = stage_dir
             paths = [os.path.join(stage_dir, rel.replace("/", os.sep)) for rel in rels]

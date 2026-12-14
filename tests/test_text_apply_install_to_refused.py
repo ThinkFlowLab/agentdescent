@@ -152,12 +152,15 @@ def test_text_from_symlink_keeps_symlink_refusal(tmp_path, capsys):
     assert "symlink" in out["error"]
 
 
-def test_text_install_to_grok_bot_keeps_grok_bot_refusal(tmp_path, capsys):
+def test_text_install_to_grok_bot_is_refused_like_other_hosts(tmp_path, capsys):
+    # #1419: a text --from file is refused like the other hosts (#1411),
+    # instead of the grok-bot "save each skill as a user skill" hint.
     src = _text_artifact(tmp_path, capsys)
     rc, out = _run(capsys, "apply", "--from", str(src), "--install-to", "grok-bot",
                    "--home", str(tmp_path / "h"), "--json")
     assert rc == 2
-    assert "grok-bot does not allow direct writes" in out["error"]
+    assert "a single text artifact" in out["error"] and "--to FILE" in out["error"]
+    assert "grok-bot does not allow direct writes" not in out["error"]
 
 
 def test_mcp_text_install_to_is_refused(tmp_path, capsys):

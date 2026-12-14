@@ -25,7 +25,7 @@ Constraints follow https://agentskills.io/specification.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 __all__ = [
     "SKILL_FILE",
@@ -232,6 +232,52 @@ def _parse(text: str) -> Optional[Tuple[Dict[str, str], Set[str]]]:
             malformed.add(key)
         out[key] = _unquote(v)
     return out, malformed
+
+
+def nested_skill_folders(paths: Iterable[str]) -> List[str]:
+    """Skill folders that sit below a directory root that has no ``SKILL.md`` (#1417).
+
+    ``paths`` are the relative POSIX paths of the files in the directory. When
+    the root itself holds a ``SKILL.md`` the list is empty. Otherwise it names
+    the folders of a direct ``<name>/SKILL.md`` and of a
+    ``skills/<name>/SKILL.md`` / ``skill/<name>/SKILL.md`` one level further
+    down -- the layouts a host install leaves in a skills root, a host root or
+    the Grok Bot scaffold. Each entry is the folder relative to the root, e.g.
+    ``"agentdescent"`` or ``"skills/agentdescent"``.
+    """
+    files = set(paths)
+    if SKILL_FILE in files:
+        return []
+    found = set()
+    for p in files:
+        parts = p.split("/")
+        if parts[-1] != SKILL_FILE:
+            continue
+        if len(parts) == 2 or (len(parts) == 3 and parts[0] in ("skills", "skill")):
+            if all(part and not part.startswith(".") for part in parts[:-1]):
+                found.add("/".join(parts[:-1]))
+    return sorted(found)
+
+
+def nested_skill_note(target: str, folders: List[str]) -> str:
+    """Say a ``skill_dir`` target holds its skills below its root, and where (#1417)."""
+    base = target.rstrip("/") or target
+    lead = (f"kind='skill_dir': {target} has no SKILL.md at its root, but holds ")
+    if len(folders) == 1:
+        return (lead + f"a skill at {folders[0]}/; point target at "
+                f"{base}/{folders[0]} instead (a host loads the skill from there)")
+    parents = {f.rsplit("/", 1)[0] if "/" in f else "" for f in folders}
+    listed = ", ".join(f"{f}/" for f in folders)
+    if len(parents) == 1:
+        parent = parents.pop()
+        lib = base if parent == "" else f"{base}/{parent}"
+        where = "directly under it" if parent == "" else f"under {parent}/"
+        return (lead + f"{len(folders)} skills {where} ({listed}); point target at "
+                f"{lib} with kind: skill_library to evolve them together, or at one "
+                "skill folder with kind: skill_dir")
+    return (lead + f"{len(folders)} skills below it ({listed}); point target at one "
+            "skill folder with kind: skill_dir, or at the directory that holds "
+            "them with kind: skill_library")
 
 
 def validate_skill_tree(state: Mapping[str, Optional[str]], *,

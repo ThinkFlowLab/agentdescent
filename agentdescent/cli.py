@@ -1340,6 +1340,37 @@ _STARTER_LIBRARY_SKILLS = (
 )
 
 
+def nested_skills_on_disk(path: str) -> List[str]:
+    """Skill folders below ``path`` when it has no root ``SKILL.md`` (#1417).
+
+    Reads the directory listing only: direct ``<name>/SKILL.md`` children and
+    ``skills/<name>/SKILL.md`` / ``skill/<name>/SKILL.md`` one level further.
+    """
+    from .skillspec import SKILL_FILE, nested_skill_folders
+
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or os.path.exists(os.path.join(root, SKILL_FILE)):
+        return []
+    found: List[str] = []
+
+    def _scan(rel: str) -> None:
+        d = os.path.join(root, rel) if rel else root
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for name in names:
+            if os.path.isfile(os.path.join(d, name, SKILL_FILE)):
+                prefix = f"{rel}/" if rel else ""
+                found.append(f"{prefix}{name}/{SKILL_FILE}")
+
+    _scan("")
+    for sub in ("skills", "skill"):
+        if os.path.isdir(os.path.join(root, sub)):
+            _scan(sub)
+    return nested_skill_folders(found)
+
+
 def count_library_skills(path: str) -> int:
     """How many ``*/SKILL.md`` folders sit directly under ``path``."""
     root = os.path.expanduser(path)
@@ -1784,6 +1815,14 @@ def write_starter_spec(
                        f"the previous copy is saved as {backup}"))
     for line in column_notes:
         report.append(("note", line))
+    if spec["kind"] == "skill_dir":
+        nested = nested_skills_on_disk(path)
+        if nested:
+            # A host skills root, a host root or the Grok Bot scaffold is
+            # guessed skill_dir and used to be written without a word (#1417).
+            from .skillspec import nested_skill_note
+
+            report.append(("warning", nested_skill_note(path, nested)))
     if spec["kind"] == "plugin":
         host_note = detect_plugin_host(path)[1]
         if host_note:

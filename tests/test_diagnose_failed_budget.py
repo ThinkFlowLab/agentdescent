@@ -45,7 +45,11 @@ def test_all_failed_calls_are_run_failed_not_unknown(monkeypatch):
 
 
 def test_clean_budget_stop_with_no_failures_stays_unknown(monkeypatch):
-    """#1166: a genuine cap after work (or with failures=0) is not run-failed."""
+    """#1166: a genuine cap after work (or with failures=0) is not run-failed.
+
+    It is named `budget-stop` rather than `unknown`, so the next step is a
+    higher cap instead of "read samples/rejected".
+    """
     _patch(monkeypatch, {
         "run_id": "r",
         "state": "done",
@@ -56,8 +60,8 @@ def test_clean_budget_stop_with_no_failures_stays_unknown(monkeypatch):
         "usage": {"calls": 19, "failures": 0, "tokens": 80},
     })
     report = diagnose_payload("r")
-    assert report.verdict == "unknown"
-    assert "samples/rejected" in " ".join(report.recommendations)
+    assert report.verdict == "budget-stop"
+    assert report.verdict != "run-failed"
 
 
 def test_partial_failures_are_not_run_failed_when_samples_exist(monkeypatch):

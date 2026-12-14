@@ -4230,6 +4230,24 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
     try:
         dest = resolve_apply_dest(to, install_to, home=home, notes=notes)
     except GrokBotInstallError:
+        # #1419: a single text artifact has no skill to save as a user skill.
+        # The grok-bot hint listed `<stage>/<internal state key>`, which the
+        # suggested `--to` never writes (it writes the stage path as a file).
+        # Refuse it like the other hosts do since #1411.
+        if source:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked or missing source keeps _grok_bot_apply_message's own error.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
+        else:
+            text_rid = _run_is_text_artifact(run_id, store=store)
+            if text_rid:
+                _refuse_text_host_install(
+                    install_to,
+                    f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                    cli_flags=cli_flags)
         raise GrokBotInstallError(
             _grok_bot_apply_message(
                 run_id=run_id, source=source, store=store, home=home)) from None

@@ -501,8 +501,10 @@ def test_plan_on_placeholder_spec_names_the_repair(tmp_path, monkeypatch):
         "--out", str(spec),
     ])
     assert code == 0, text
+    # Bare `plan` does not know which starter verb wrote the spec, and this
+    # spec came from `init`, so it names both writers.
     want = (
-        f"re-run algorithms run with --model / --base-url, or fill the "
+        f"re-run init / algorithms run with --model / --base-url, or fill the "
         f"placeholders in {spec}, then agentdescent plan {spec} --probe"
     )
     code, text = _run(["--json", "plan", str(spec)])

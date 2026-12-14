@@ -1528,6 +1528,41 @@ def _model_url_repair_next(out: str) -> str:
             f"placeholders in {out}, then agentdescent plan {out} --probe")
 
 
+def _plan_model_url_repair_next(out: str) -> str:
+    """CLI ``next`` when bare ``plan`` refused a starter's placeholders.
+
+    ``plan`` does not know which verb wrote the spec, and the Path A recipe
+    (`demo` footer, `init` ``then:``) writes it with ``init``. Naming only
+    ``algorithms run`` sent an ``init`` user to a verb whose positional
+    ``name`` (the algorithm) they never chose, and a bare
+    ``algorithms run --model ...`` exits 2 on usage. Name both starter
+    writers, as the error text itself does ("re-run init / `algorithms
+    run`"). ``algorithms run``'s own ``next`` keeps naming itself (#1360).
+    """
+    return (f"re-run init / algorithms run with --model / --base-url, or fill "
+            f"the placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _plan_failed_next(out: str, spec: Dict[str, Any], error: str = "") -> Optional[str]:
+    """``next`` for a bare ``plan`` refusal, or ``None`` to print none.
+
+    When placeholders come with a data refusal (too few cases), the
+    cases-file repair is named first, as ``algorithms run`` already does
+    (#1382): the placeholder-only line hid that the cases file was short too.
+    """
+    placeholder = _needs_model_url_repair(spec, error)
+    data_step = _data_repair_step(spec, error) if placeholder else None
+    if data_step:
+        # Only beside the placeholder repair: a data-only refusal keeps its
+        # stderr-only `error:` line (#553), which already names the cases.
+        return (f"{data_step}, and re-run init / algorithms run with "
+                f"--model / --base-url or fill the placeholders in {out}, "
+                f"then agentdescent plan {out} --probe")
+    if placeholder:
+        return _plan_model_url_repair_next(out)
+    return None
+
+
 def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
     """The cases-file repair when plan refused the data, not the spec (#1382).
 
@@ -3068,8 +3103,10 @@ def cmd_plan(a: argparse.Namespace) -> int:
         # human `error: ...` line on stderr as a spec that does not compile (#553).
         # Placeholder / bare-opencode refusals also name the repair in `next`
         # so following it is not a second dead end (#1360).
-        if _needs_model_url_repair(spec.to_dict(), payload.get("error") or ""):
-            payload["next"] = _model_url_repair_next(a.spec)
+        plan_next = _plan_failed_next(
+            a.spec, spec.to_dict(), payload.get("error") or "")
+        if plan_next:
+            payload["next"] = plan_next
         if not a.json:
             print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
             if payload.get("next"):

@@ -41,14 +41,6 @@ def _listed(err):
     return [line.strip()[2:] for line in err.splitlines() if line.strip().startswith("- ")]
 
 
-def _tree(root):
-    out = []
-    for dirpath, _, files in os.walk(root):
-        for f in files:
-            out.append(os.path.relpath(os.path.join(dirpath, f), root))
-    return sorted(out)
-
-
 def test_skill_dir_run_lists_references_rules(tmp_path, capsys):
     _, rid = _demo(tmp_path, capsys, "sd", "--kind", "skill_dir")
     rc, out, err = _run(capsys, "apply", rid, "--install-to", "grok-bot",

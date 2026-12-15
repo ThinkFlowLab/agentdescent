@@ -182,3 +182,19 @@ def test_run_tournament_annotation_names_the_return_type():
     import typing
     hints = typing.get_type_hints(tournament.run_tournament)
     assert hints["return"] is AlgorithmTournamentReport
+
+
+def test_named_arm_keeps_the_specs_params_when_it_names_the_same_algorithm(tmp_path):
+    # The demo skill_library evoskill spec carries batch_size=1; dropping it
+    # made the `evoskill` arm score 0.500 while `default` (the same recipe)
+    # scored 1.000.
+    spec = _dir_spec(str(tmp_path),
+                     algorithm={"name": "evoskill", "params": {"batch_size": 1}})
+    same = tournament._arm_spec(spec, "evoskill", 0, rounds=None, max_seconds=None)
+    assert same.algorithm == {"name": "evoskill", "params": {"batch_size": 1}}
+    alias = tournament._arm_spec(spec, "EVOSKILL", 0, rounds=None, max_seconds=None)
+    assert alias.algorithm == {"name": "evoskill", "params": {"batch_size": 1}}
+    other = tournament._arm_spec(spec, "archive_selection", 0, rounds=None,
+                                 max_seconds=None)
+    assert other.algorithm == "archive_selection"
+    assert spec.algorithm == {"name": "evoskill", "params": {"batch_size": 1}}

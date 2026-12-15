@@ -6,6 +6,165 @@ All notable changes to AgentDescent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-11
+
+### Fixed
+
+- MCP `safety`, `portfolio`, and `audit_trace` descriptions no longer say
+  they are the same data as a CLI `--json` command, and `release_verify`
+  names the `release` tool rather than `agentdescent release --json`. CLI
+  `--help` is unchanged (#1348).
+
+- MCP `rsi` tool description names the `archive` field, not the CLI
+  `--archive` flag. CLI `--help` is unchanged (#1350).
+
+- Path A MCP server instructions name `AGENTDESCENT_MCP_ADVANCED=1` as the
+  way to expose advanced tools, and no longer tell hosts to restart with
+  `--advanced`. CLI `mcp --help` is unchanged (#1352).
+
+- The installed host skill names `AGENTDESCENT_MCP_ADVANCED=1` as the way
+  to expose advanced MCP tools, and no longer tells hosts the server was
+  started with `--advanced`. CLI `mcp --help` is unchanged (#1354).
+
+- The installed host skill's Path A algorithm-card procedure names
+  `list_algorithms` / `algorithm_spec` (and `model` / `base_url`) for a
+  named card, and no longer presents CLI `algorithms list` / `run` as the
+  MCP path. The Without MCP recipes are unchanged (#1356).
+
+- The installed `/evolve` and `/algorithms` slash commands name
+  `list_algorithms` / `describe_algorithm` / `algorithm_spec` (and
+  `plan` with `probe=true`) for a named card, and no longer present CLI
+  `algorithms list` / `show` or `init --algorithm` as the MCP path. The
+  Without MCP recipes are unchanged (#1358).
+
+- `algorithms run` without `--model` / `--base-url` now names re-running
+  with those flags (or filling the placeholders) in both the human `next:`
+  and `--json` `next`, instead of only `plan --probe` on a spec that will
+  exit 2. `plan` on that placeholder spec prints the same repair. `init`
+  and MCP `algorithm_spec` wording are unchanged (#1360).
+
+- The installed host skill's Path A plan procedure now names
+  `plan(spec, probe=true)` and the `max_calls` / `max_usd` fields on
+  `plan` / `start`, not CLI `plan --probe` or `--max-calls`. The
+  Without MCP alternative and cheatsheet still name the CLI flags
+  (#1362).
+
+- The installed host skill's Path A apply procedure now names
+  `dry_run=true` on the `apply` tool, not CLI `--dry-run`, as where
+  `noop: true` is visible. The Without MCP cheatsheet still names the
+  CLI flag (#1364).
+
+- The installed host skill's Path A zero-key demo-refusal now names
+  `algorithm_spec` with `model` / `base_url` after `doctor`, not CLI
+  `algorithms run`. The Without MCP alternative still names the CLI
+  recipe (#1366).
+
+- `algorithms run --json` and MCP `algorithm_spec` now keep the plan's
+  notes (algorithm, layout, validity, held-out) alongside init's report
+  notes, so the human "+N more; --json lists every note" line is true
+  (#1368).
+
+- The installed host skill's Path A algorithm-card procedure now frames
+  tournament as CLI-only and tells the host to suggest the command to the
+  user, not look for a tool. The Without MCP alternative and cheatsheet
+  still name the CLI recipe (#1370).
+
+- The installed host skill's Path A plan step now frames campaign as
+  CLI-only and tells the host to suggest the command to the user, not
+  look for a tool. The Without MCP alternative and cheatsheet still
+  name the CLI recipe (#1372).
+
+- `agentdescent algorithms run` and `agentdescent init` now write `target` and a
+  user-given `data.path` (and a `score.cmd` grader file, if present) into the
+  starter spec as absolute paths, resolved against the directory that wrote it,
+  the same way MCP `algorithm_spec` already does. The written spec now plans and
+  evolves from any directory. Relative paths written into a spec by hand are
+  still resolved against the reader's directory as before (#1374).
+
+- `resume` (CLI and MCP) no longer relaunches a run that stopped at the caller's
+  `--max-calls` with no call cap. The caller's cap is stored with the run and a
+  resume re-applies it as a total over every launch of the run: a cap that is
+  already spent stops the resumed run before its first call, and its status says
+  `max_calls: N call(s) made, cap N`. `resume --max-calls M` and MCP
+  `resume(run_id, max_calls=M)` continue the run with a new total cap of `M`. A
+  relaunch also clears the previous launch's `stop_detail`, so the live status
+  shows only the cap this launch enforces. The operator ceiling
+  `AGENTDESCENT_MAX_CALLS` and the MCP Ticket keep their behaviour (#1375).
+
+- `agentdescent resume --json` and `agentdescent cancel --json` now print the
+  run's status object on stdout instead of the human status line, matching what
+  MCP `resume` / `cancel` return. The error path under `--json` was already JSON
+  (#658); plain output is unchanged (#1378).
+
+- `docs/testing-guide.md` now lists the offline agent / reflector pair that
+  `agentdescent demo --dir` writes for each kind (`skill_dir`, `text`,
+  `skill_library`, and the `evoskill` reflector), instead of naming only the
+  `skill_dir` pair. The `kind='text'` refusal for a workspace agent names
+  `agentdescent.demo:offline_text_agent`, and a failed CLI-agent call whose
+  stderr is longer than 400 characters keeps both its start and its final
+  exception line (#1380).
+
+- `agentdescent algorithms run` no longer says `next: fix <spec>` when plan
+  refused the cases file: too few cases names `add cases to <cases> until it has
+  at least 4`, and a missing cases path names `create <cases> …`, each followed
+  by the same `plan <spec> --probe` preflight. When the model / URL are still
+  placeholders, both repairs are named. MCP `algorithm_spec` returns the same
+  cases-file repair in host wording (#1382).
+
+- The reply of `resume` (CLI line, `resume --json`, MCP `resume`) no longer shows
+  the previous launch's `calls_cap` as the denominator. `runstore.launch` returned
+  the status before the detached child had written the cap it enforces, so
+  `resume --max-calls 12` on a run stopped at 6/6 answered `running calls=6/6`
+  (`--json`: `calls_cap: 6`, `user_max_calls: 12`). The relaunch now writes the
+  denominator this launch enforces, with the same rule the child applies: the
+  caller's total, lowered to the calls earlier launches made plus this launch's
+  per-launch allowance (run option, operator ceiling, Ticket number, or the spec's
+  `evolve.max_calls`). A resume with no caller total writes no `calls_cap` (#1384).
+
+- `agentdescent algorithms run` and MCP `algorithm_spec` no longer point `next`
+  at a bare `plan --probe` (human: `fix <spec>, then plan --probe`) when plan
+  refused a `module:attribute` ref that is the callable itself, such as
+  `--agent agentdescent.demo:offline_text_agent`. `next` now names the edit of
+  the written spec, `set "call": false on "agent" in <spec> ({"agent": {"ref":
+  "...", "call": false}})`, then the same preflight; MCP says it in tool
+  wording (#1386).
+
+- `agentdescent install dsh` now writes the hooks row's `configPath` as the
+  absolute path of the `hooks.json` it wrote, including when `--home` or
+  `DSH_HOME` moved the dsh root. The literal `~/.dsh/...` it wrote before was
+  never expanded by the `@deepseek-ai/dsh-hooks-claude-code` bridge, so the
+  SessionStart hook was never registered (#1388).
+
+- `plan` / `evolve` (CLI and MCP `plan`) now warn when the effective algorithm
+  is `evoskill` and `reflect` is one of the demo's `<EDITS>` offline reflectors
+  (`agentdescent.demo:offline_library_reflector` or
+  `agentdescent.demo:offline_reflector`). The warning names the replacement,
+  `{"ref": "agentdescent.demo:offline_evoskill_reflector", "call": false}` with
+  `"batch_size": 1`, instead of letting the run store the raw `<EDITS>` blob as
+  an induced skill. `docs/testing-guide.md` says that `evolve --algorithm
+  evoskill` does not swap the reflector (#1389).
+
+- The `skill_dir` offline agent (`agentdescent.demo:offline_agent`) now reads an
+  evoskill-induced `references/<slug>.md` before the seeded `references/rules.md`,
+  so `demo --kind skill_dir --algorithm evoskill` (CLI and MCP `demo`) reaches
+  `0.000 -> 1.000` instead of ending `0.000 -> 0.000` with exit 1. A learned
+  reference with no `COLUMN:` line falls back to `rules.md` (#1392).
+
+- `plan` / `evolve` (CLI and MCP `plan`) now warn when `reflect` is the demo's
+  evoskill offline reflector (`agentdescent.demo:offline_evoskill_reflector`)
+  and the effective algorithm on a tree kind (`skill_dir`, `skill_library`,
+  `agent_dir`) is not evoskill, such as `archive_selection` or the default
+  engine. That reflector answers evoskill's Proposer/Generator protocol, which
+  the tree `<EDITS>` parser drops as no proposal, so the run ended at the seed
+  reward with exit 0 and every round `considered: 0`. The warning names the
+  kind's `<EDITS>` demo reflector, or running it with evoskill. This is the
+  reverse of #1389; `docs/testing-guide.md` mentions it (#1394).
+
+- `demo --kind skill_dir --algorithm evoskill` now reports the induced
+  `references/column-amount.md` in "what it learned" (CLI text, `--json`, and MCP
+  `demo` `learned`) instead of the unchanged seed `rules.md -> 'COLUMN: id'`,
+  which a run that reached `1.000` never learned (#1396).
+
 ## [0.12.0] — 2026-12-04
 
 ### Added
@@ -8791,7 +8950,8 @@ First public release on PyPI as **`agentdescent`**.
   discrete-space `Aggregator`, staleness policies, DP/TP/PP parallelism, layered
   governance, and the provider-agnostic `agentdescent.agents` completion layer.
 
-[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.9.0...v0.10.0

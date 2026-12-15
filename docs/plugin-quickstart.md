@@ -10,10 +10,10 @@ until step 4.
 
 ## 1. Install
 
-Install **0.12.0** from PyPI with its MCP extra:
+Install **0.12.1** from PyPI with its MCP extra:
 
 ```bash
-pip install "agentdescent[mcp]>=0.12.0"
+pip install "agentdescent[mcp]>=0.12.1"
 ```
 
 Or, from a source checkout:
@@ -234,6 +234,13 @@ no worker CLI installed it writes `claude_code` as a placeholder and warns;
 the `host` CLI is checked on its own: it comes from the plugin's format (a
 `.claude-plugin/` tree needs `claude`), so an installed `agent` does not make
 a missing host pass, and `plan`, `evolve` and MCP `start` refuse it by name.
+`init`, `algorithms run` and MCP `algorithm_spec` read that format from the
+directory: `.claude-plugin/` is `claude_code`, `cordis.patch.yml` or a
+`package.json` with a `dsh` key is `dsh`, `config.toml` or `.codex/` is
+`codex`, and `opencode.json` / `opencode.jsonc`, `.opencode/` or a singular
+`skill/` directory is `opencode`. With no marker the spec keeps `"host": "dsh"`;
+when there is no marker, or markers of more than one host, a warning names the
+`host` field to set (#1414).
 
 The reflector (the model that proposes each edit) is an `openai_compatible`
 call, and `init` never guesses its model or endpoint: it writes `<your-model>`

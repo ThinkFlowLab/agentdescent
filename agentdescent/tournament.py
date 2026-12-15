@@ -22,7 +22,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import algorithms as _algorithms
 from .evolvespec import EvolveSpec, estimate, compose
@@ -94,12 +94,35 @@ class AlgorithmTournamentReport:
         }
 
 
+def _named_arm_algorithm(spec: EvolveSpec, name: str) -> Any:
+    """The ``algorithm`` a named arm runs under.
+
+    A named arm replaces the method, and with it the spec's params, because
+    params belong to the algorithm that declared them. When the arm names the
+    algorithm the spec already runs (under its registered name or an alias),
+    the spec's own ``algorithm`` is kept, params included, so the arm measures
+    the same recipe as ``default`` and as ``evolve`` / ``--algorithm`` (which
+    keeps the spec's params when the name is unchanged).
+    """
+    current = spec.algorithm
+    current_name = current.get("name") if isinstance(current, Mapping) else current
+    if isinstance(current_name, str):
+        try:
+            if (_algorithms.get(current_name).name
+                    == _algorithms.get(name, where="arm").name):
+                return copy.deepcopy(current)
+        except _algorithms.AlgorithmError:
+            pass
+    return name
+
+
 def _arm_spec(spec: EvolveSpec, name: str, seed: int, *, rounds: Optional[int],
               max_seconds: Optional[float]) -> EvolveSpec:
     arm = copy.deepcopy(spec)
     # `default` means the spec's own recipe -- including its own `algorithm`.
     # A named arm replaces the method (and therefore its params) for that run.
-    arm.algorithm = spec.algorithm if name == DEFAULT_ARM else name
+    arm.algorithm = (spec.algorithm if name == DEFAULT_ARM
+                     else _named_arm_algorithm(spec, name))
     evolve = dict(getattr(arm, "evolve", None) or {})
     evolve["seed"] = int(seed)
     if rounds is not None:

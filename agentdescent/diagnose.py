@@ -332,6 +332,40 @@ def diagnose_payload(run_id: str, *, store: Optional[str] = None) -> DiagnosisRe
                 "run `agentdescent doctor` before retrying",
             ))
 
+    # A run that stopped on its own call/dollar cap is not a verdict about the
+    # agent, the gate or the data: it simply did not get to finish. Such a run
+    # used to fall through to `agent-failures` ("fix the skill/prompt") or
+    # `partial-improvement` ("raise rounds"), and a bare `resume` keeps the
+    # spent cap (#1375), so neither next step continued it.
+    if payload.get("stop_reason") == "budget":
+        detail = payload.get("stop_detail")
+        stopped = (f"the run stopped at its budget ({detail}) before reaching "
+                   "the target" if detail else
+                   "the run stopped at its budget before reaching the target")
+        if final_value is not None:
+            stopped += f"; held-out reward {final_value:.3f}"
+        evidence: Dict[str, Any] = {"stop_reason": "budget"}
+        if detail:
+            evidence["stop_detail"] = detail
+        evidence.update({"initial_reward": float(initial) if initial is not None else None,
+                         "final_reward": final_value, "outcomes": outcomes})
+        if str(detail or "").startswith("max_usd"):
+            # `resume` has no dollar-cap argument, and the spec's own
+            # `evolve.max_usd` applies again on a relaunch.
+            nxt = ("raise `evolve.max_usd` in the spec (with "
+                   "`evolve.usd_per_call`), then start a new run: "
+                   "`agentdescent evolve <spec>`")
+        else:
+            nxt = (f"continue it with a higher total call cap: `agentdescent "
+                   f"resume {run_id} --max-calls <N>` (a bare resume keeps "
+                   "the spent cap)")
+        return _report(
+            run_id, "budget-stop", stopped,
+            evidence=evidence,
+            recommendations=(nxt,
+                             "review what the run reached: "
+                             f"`agentdescent show {run_id}`"))
+
     samples = _samples(payload)
     rejected = _rejected(payload)
     low = [sample for sample in samples

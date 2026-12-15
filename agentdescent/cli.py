@@ -430,6 +430,62 @@ def guess_kind(path: str) -> str:
     return "skill_dir"
 
 
+def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
+    """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
+
+    ``init``, ``algorithms run`` and MCP ``algorithm_spec`` used to pick
+    ``claude_code`` only when ``.claude-plugin/`` exists and ``dsh`` otherwise,
+    so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode bundle
+    (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
+    for ``dsh``. The layout is read from the markers each host uses:
+
+    - ``.claude-plugin/`` -> ``claude_code``
+    - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
+    - ``config.toml`` or ``.codex/`` -> ``codex``
+    - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
+      ``skill/`` directory -> ``opencode``
+
+    With no marker the host stays ``dsh``, as before. When markers name more
+    than one host, or none is found, the note says so and names the ``host``
+    field, so the guess is not silent.
+    """
+    p = os.path.expanduser(path)
+    found: List[str] = []
+    if os.path.exists(os.path.join(p, ".claude-plugin")):
+        found.append("claude_code")
+    dsh_pkg = False
+    if os.path.isfile(os.path.join(p, "package.json")):
+        try:
+            with open(os.path.join(p, "package.json"), encoding="utf-8") as fh:
+                pkg = json.load(fh)
+            dsh_pkg = isinstance(pkg, dict) and "dsh" in pkg
+        except (OSError, ValueError):
+            dsh_pkg = False
+    if os.path.exists(os.path.join(p, "cordis.patch.yml")) or dsh_pkg:
+        found.append("dsh")
+    if (os.path.isfile(os.path.join(p, "config.toml"))
+            or os.path.exists(os.path.join(p, ".codex"))):
+        found.append("codex")
+    if (os.path.isfile(os.path.join(p, "opencode.jsonc"))
+            or os.path.isfile(os.path.join(p, "opencode.json"))
+            or os.path.exists(os.path.join(p, ".opencode")) or os.path.isdir(os.path.join(p, "skill"))):
+        found.append("opencode")
+    hosts = "`dsh`, `claude_code`, `codex` or `opencode`"
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return "dsh", (
+            f"kind=plugin: no host layout marker found under {path} "
+            "(.claude-plugin/, cordis.patch.yml or a package.json with `dsh`, "
+            "config.toml or .codex/, opencode.json(c), .opencode/ or skill/); "
+            f'wrote "host": "dsh" -- set `host` to {hosts} if that is wrong')
+    host = found[0]
+    return host, (
+        f"kind=plugin: {path} has layout markers of more than one host "
+        f"({', '.join(found)}); wrote \"host\": \"{host}\" -- set `host` to "
+        f"{hosts} if that is wrong")
+
+
 def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] = None,
                  agent: Optional[str] = None,
                  agent_explicit: bool = False, model: Optional[str] = None,
@@ -481,8 +537,7 @@ def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] =
         spec["entrypoint"] = ["python", "main.py"]
         spec["reflect"] = dict(llm)
     if kind == "plugin":
-        spec["host"] = ("claude_code" if os.path.exists(os.path.join(p, ".claude-plugin"))
-                        else "dsh")
+        spec["host"] = detect_plugin_host(p)[0]
         spec["reflect"] = dict(llm)
     if kind == "policy_slot":
         # `target` is a slot, not a path, and `data` holds refs rather than rows
@@ -1285,6 +1340,37 @@ _STARTER_LIBRARY_SKILLS = (
 )
 
 
+def nested_skills_on_disk(path: str) -> List[str]:
+    """Skill folders below ``path`` when it has no root ``SKILL.md`` (#1417).
+
+    Reads the directory listing only: direct ``<name>/SKILL.md`` children and
+    ``skills/<name>/SKILL.md`` / ``skill/<name>/SKILL.md`` one level further.
+    """
+    from .skillspec import SKILL_FILE, nested_skill_folders
+
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or os.path.exists(os.path.join(root, SKILL_FILE)):
+        return []
+    found: List[str] = []
+
+    def _scan(rel: str) -> None:
+        d = os.path.join(root, rel) if rel else root
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for name in names:
+            if os.path.isfile(os.path.join(d, name, SKILL_FILE)):
+                prefix = f"{rel}/" if rel else ""
+                found.append(f"{prefix}{name}/{SKILL_FILE}")
+
+    _scan("")
+    for sub in ("skills", "skill"):
+        if os.path.isdir(os.path.join(root, sub)):
+            _scan(sub)
+    return nested_skill_folders(found)
+
+
 def count_library_skills(path: str) -> int:
     """How many ``*/SKILL.md`` folders sit directly under ``path``."""
     root = os.path.expanduser(path)
@@ -1440,6 +1526,41 @@ def _model_url_repair_next(out: str) -> str:
     """
     return (f"re-run algorithms run with --model / --base-url, or fill the "
             f"placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _plan_model_url_repair_next(out: str) -> str:
+    """CLI ``next`` when bare ``plan`` refused a starter's placeholders.
+
+    ``plan`` does not know which verb wrote the spec, and the Path A recipe
+    (`demo` footer, `init` ``then:``) writes it with ``init``. Naming only
+    ``algorithms run`` sent an ``init`` user to a verb whose positional
+    ``name`` (the algorithm) they never chose, and a bare
+    ``algorithms run --model ...`` exits 2 on usage. Name both starter
+    writers, as the error text itself does ("re-run init / `algorithms
+    run`"). ``algorithms run``'s own ``next`` keeps naming itself (#1360).
+    """
+    return (f"re-run init / algorithms run with --model / --base-url, or fill "
+            f"the placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _plan_failed_next(out: str, spec: Dict[str, Any], error: str = "") -> Optional[str]:
+    """``next`` for a bare ``plan`` refusal, or ``None`` to print none.
+
+    When placeholders come with a data refusal (too few cases), the
+    cases-file repair is named first, as ``algorithms run`` already does
+    (#1382): the placeholder-only line hid that the cases file was short too.
+    """
+    placeholder = _needs_model_url_repair(spec, error)
+    data_step = _data_repair_step(spec, error) if placeholder else None
+    if data_step:
+        # Only beside the placeholder repair: a data-only refusal keeps its
+        # stderr-only `error:` line (#553), which already names the cases.
+        return (f"{data_step}, and re-run init / algorithms run with "
+                f"--model / --base-url or fill the placeholders in {out}, "
+                f"then agentdescent plan {out} --probe")
+    if placeholder:
+        return _plan_model_url_repair_next(out)
+    return None
 
 
 def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
@@ -1729,6 +1850,18 @@ def write_starter_spec(
                        f"the previous copy is saved as {backup}"))
     for line in column_notes:
         report.append(("note", line))
+    if spec["kind"] == "skill_dir":
+        nested = nested_skills_on_disk(path)
+        if nested:
+            # A host skills root, a host root or the Grok Bot scaffold is
+            # guessed skill_dir and used to be written without a word (#1417).
+            from .skillspec import nested_skill_note
+
+            report.append(("warning", nested_skill_note(path, nested)))
+    if spec["kind"] == "plugin":
+        host_note = detect_plugin_host(path)[1]
+        if host_note:
+            report.append(("warning", host_note))
     if spec["kind"] == "text":
         from .evolvespec import looks_like_path_target
         if looks_like_path_target(path) and not os.path.isfile(os.path.expanduser(path)):
@@ -2970,8 +3103,10 @@ def cmd_plan(a: argparse.Namespace) -> int:
         # human `error: ...` line on stderr as a spec that does not compile (#553).
         # Placeholder / bare-opencode refusals also name the repair in `next`
         # so following it is not a second dead end (#1360).
-        if _needs_model_url_repair(spec.to_dict(), payload.get("error") or ""):
-            payload["next"] = _model_url_repair_next(a.spec)
+        plan_next = _plan_failed_next(
+            a.spec, spec.to_dict(), payload.get("error") or "")
+        if plan_next:
+            payload["next"] = plan_next
         if not a.json:
             print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
             if payload.get("next"):
@@ -3135,6 +3270,27 @@ def _warn_unusable(spec: EvolveSpec) -> None:
     for line in _unusable_refs(spec):
         print(f"warning: {line}", file=sys.stderr)
 
+
+def _warn_arm_reflector_mismatch(arms: List[Tuple[Optional[str], EvolveSpec]]) -> None:
+    """Warn on stderr when an arm's effective algorithm mismatches the demo reflector.
+
+    `plan` / `evolve` warn about the evoskill / <EDITS> demo reflector pairings
+    (#1389, #1394), but `tournament` and `campaign` run the same spec under
+    named algorithms and printed nothing, so an arm could score 0.000 because
+    of the pairing with no explanation (#1403). Each arm is checked with the
+    algorithm it actually runs. A named arm is prefixed `arm <name>:`; stderr
+    keeps `--json` stdout parseable.
+    """
+    seen = set()
+    for name, arm in arms:
+        line = _evoskill_edits_reflector_warning(arm)
+        if not line:
+            continue
+        text = f"arm {name}: {line}" if name else line
+        if text in seen:
+            continue
+        seen.add(text)
+        print(f"warning: {text}", file=sys.stderr)
 
 def _warn_budget_round(comp, budget_usd: Optional[float],
                        usd_per_call: Optional[float]) -> Optional[str]:
@@ -3879,6 +4035,27 @@ def resolve_apply_dest(to: Optional[str], install_to: Optional[str], *,
     return resolved_install if install_to else to
 
 
+def _grok_bot_skill_files(rels) -> List[str]:
+    """Every file of the skill(s) a grok-bot user-skill hint should list (#1425).
+
+    The hint used to list only ``SKILL.md`` files, so a ``skill_dir`` whose
+    learned change lives in ``references/rules.md`` (or an evoskill-induced
+    ``references/<slug>.md``) was saved to Grok Bot without what it learned.
+    List all files, except a library's own top-level ``spec.json`` /
+    ``cases.jsonl``, which a host install does not treat as skill files
+    (#1405, #1409). ``.git`` / ``__pycache__`` entries are left out.
+    """
+    out = []
+    for rel in rels:
+        parts = rel.replace(os.sep, "/").split("/")
+        if any(p in (".git", "__pycache__") for p in parts):
+            continue
+        if len(parts) == 1 and parts[0] in ("spec.json", "cases.jsonl"):
+            continue
+        out.append(rel)
+    return sorted(out)
+
+
 def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                             source: Optional[str] = None,
                             store: Optional[str] = None,
@@ -3902,6 +4079,7 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             paths = [src]
         else:
             rels: List[str] = []
+            found: List[str] = []
             for dirpath, dirnames, filenames in os.walk(src):
                 dirnames[:] = sorted(
                     d for d in dirnames
@@ -3909,8 +4087,15 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                     and not os.path.islink(os.path.join(dirpath, d)))
                 for fname in sorted(filenames):
                     full = os.path.join(dirpath, fname)
-                    if fname == "SKILL.md" and not os.path.islink(full):
-                        rels.append(os.path.relpath(full, src))
+                    if os.path.islink(full):
+                        continue
+                    rel = os.path.relpath(full, src)
+                    found.append(rel)
+                    if fname == "SKILL.md":
+                        rels.append(rel)
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(found)
             paths = [os.path.join(src, rel) for rel in sorted(rels)] or [src]
         return "\n".join([
             f"grok-bot does not allow direct writes ({user_dir} is read-only). "
@@ -3929,7 +4114,10 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             rels = sorted(
                 k for k in result.state
                 if k == "SKILL.md" or k.endswith("/SKILL.md"))
-            if not rels:
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(result.state)
+            else:
                 rels = sorted(result.state)
             stage_target = stage_dir
             paths = [os.path.join(stage_dir, rel.replace("/", os.sep)) for rel in rels]
@@ -3980,6 +4168,121 @@ def _operator_write_guard() -> Optional[Callable[[str, str], Any]]:
     return check_write
 
 
+def _skill_dir_install_dest(run_id: Optional[str], dest: str, *,
+                           store: Optional[str] = None) -> str:
+    """Put a ``skill_dir`` run under its own name inside an ``--install-to`` root (#1406).
+
+    ``--install-to`` names a host skills root, and a host finds a skill as
+    ``<skills root>/<name>/SKILL.md``. A ``skill_library`` tree's keys already
+    start with ``<skill>/``, but a ``skill_dir`` tree's keys are relative to the
+    skill directory itself (``SKILL.md``, ``references/...``), so writing them
+    under the root put ``SKILL.md`` at ``<skills root>/SKILL.md``, where no host
+    looks for it, and a second skill_dir install overwrote the first. Append the
+    target directory's basename for that kind only. ``--to`` keeps writing the
+    skill's contents into the directory the user named. A run that cannot be
+    read is left alone so ``apply_payload`` reports it as before.
+    """
+    if not run_id:
+        return dest
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return dest
+    if spec.kind != "skill_dir":
+        return dest
+    name = os.path.basename(os.path.normpath(os.path.expanduser(str(spec.target))))
+    if not name or name in (os.curdir, os.pardir, os.sep):
+        return dest
+    return os.path.join(dest, name)
+
+
+def _top_level_spec_kind(src: str) -> Optional[str]:
+    """``kind`` of a top-level ``spec.json`` that is an AgentDescent spec, else None."""
+    path = os.path.join(src, "spec.json")
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return None
+    kind = obj.get("kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _from_host_install(source: str, dest: str) -> Tuple[str, Tuple[str, ...]]:
+    """Apply the host-install rules of ``apply <run_id> --install-to`` to ``--from`` (#1409).
+
+    ``campaign`` keeps no run id, so its result is installed with
+    ``apply --from <artifact>``. That branch returned before the
+    ``--install-to`` adjustments for stored runs: a ``skill_dir`` artifact was
+    written flat into the host skills root (#1406), and a ``skill_library``
+    artifact copied the library's own top-level ``spec.json`` (#1405) and its
+    ``cases.jsonl`` eval data next to the skills. ``--from`` has no stored
+    spec, so the artifact directory is classified from its contents: a root
+    ``SKILL.md`` is one skill (``skill_dir``); otherwise a top-level
+    ``spec.json`` naming ``kind: skill_library``, or no root ``SKILL.md`` with
+    at least two ``*/SKILL.md`` children, is a library. Anything else is left
+    as it was.
+    """
+    src = os.path.abspath(os.path.expanduser(source))
+    if os.path.islink(src) or not os.path.isdir(src):
+        return dest, ()
+    spec_kind = _top_level_spec_kind(src)
+    if os.path.isfile(os.path.join(src, "SKILL.md")):
+        name = os.path.basename(os.path.normpath(src))
+        if not name or name in (os.curdir, os.pardir, os.sep):
+            return dest, ()
+        return os.path.join(dest, name), ()
+    if spec_kind == "skill_library" or (
+            spec_kind is None and count_library_skills(src) >= 2):
+        skip = ["cases.jsonl"]
+        if spec_kind == "skill_library":
+            skip.append("spec.json")
+        return dest, tuple(skip)
+    return dest, ()
+
+
+def _refuse_text_host_install(install_to: str, what: str, *,
+                             cli_flags: bool) -> None:
+    """Refuse a single text artifact bound for an ``--install-to`` root (#1411).
+
+    ``--install-to`` names a host skills root (a directory of skills). A text
+    artifact is one file, so when the skills root did not exist yet the text
+    writer created it as a regular file (``~/.codex/skills`` holding the
+    prompt), and every later skill install into that host failed with "is a
+    file, not a directory". When the root already existed as a directory the
+    text-destination refusal fired, so the outcome depended on whether the host
+    had been used. Refuse either way, before anything is written.
+    """
+    if cli_flags:
+        raise runstore.RunStoreError(
+            f"{what} a single text artifact, and --install-to {install_to!r} "
+            "names a host skills root, which holds skill directories, not a "
+            "text file; pass --to FILE to write it to a file, or read it with "
+            "`show`")
+    raise runstore.RunStoreError(
+        f"{what} a single text artifact, and install_to {install_to!r} "
+        "names a host skills root, which holds skill directories, not a "
+        "text file; pass to=FILE to write it to a file, or read it with show")
+
+
+def _run_is_text_artifact(run_id: Optional[str], *,
+                          store: Optional[str] = None) -> Optional[str]:
+    """The resolved id when ``run_id`` names a run whose result is one text file."""
+    if not run_id:
+        return None
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return None
+    return rid if spec.kind in ("text", "policy_slot") else None
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -3996,6 +4299,24 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
     try:
         dest = resolve_apply_dest(to, install_to, home=home, notes=notes)
     except GrokBotInstallError:
+        # #1419: a single text artifact has no skill to save as a user skill.
+        # The grok-bot hint listed `<stage>/<internal state key>`, which the
+        # suggested `--to` never writes (it writes the stage path as a file).
+        # Refuse it like the other hosts do since #1411.
+        if source:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked or missing source keeps _grok_bot_apply_message's own error.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
+        else:
+            text_rid = _run_is_text_artifact(run_id, store=store)
+            if text_rid:
+                _refuse_text_host_install(
+                    install_to,
+                    f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                    cli_flags=cli_flags)
         raise GrokBotInstallError(
             _grok_bot_apply_message(
                 run_id=run_id, source=source, store=store, home=home)) from None
@@ -4005,16 +4326,35 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 "--from needs --to/--install-to PATH (where to install the artifact)"
                 if cli_flags
                 else "from needs to/install_to PATH (where to install the artifact)")
+        if install_to:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked source keeps apply_from_payload's own refusal.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
+        skip_top: Tuple[str, ...] = ()
+        if install_to:
+            dest, skip_top = _from_host_install(source, dest)
         return (apply_from_payload(source, to=dest, dry_run=dry_run, backup=backup,
-                                   check_write=check_write),
+                                   check_write=check_write, skip_top=skip_top),
                 notes, source)
+    if install_to and dest:
+        text_rid = _run_is_text_artifact(run_id, store=store)
+        if text_rid:
+            _refuse_text_host_install(
+                install_to,
+                f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                cli_flags=cli_flags)
+        dest = _skill_dir_install_dest(run_id, dest, store=store)
+    host_install = bool(install_to and dest and not source)
     if not run_id:
         raise runstore.RunStoreError(
             "apply needs a run_id, or --from PATH --to/--install-to PATH"
             if cli_flags
             else "apply needs a run_id, or from PATH and to/install_to PATH")
     return (apply_payload(run_id, to=dest, store=store, dry_run=dry_run, backup=backup,
-                          check_write=check_write),
+                          check_write=check_write, host_install=host_install),
             notes, f"run {run_id}")
 
 
@@ -4092,9 +4432,42 @@ def _refuse_dest_link(top: str, path: str) -> None:
             "another --to")
 
 
+def _without_run_spec(result: Any, spec: EvolveSpec) -> Any:
+    """Drop the run's own ``spec.json`` from a ``skill_library`` tree bound for a host (#1405).
+
+    ``demo --kind skill_library --dir D`` keeps its spec at ``D/spec.json``, and
+    ``D`` is the library target, so the loader reads that spec as a library
+    file. Applying back to ``D`` leaves it where it was, but
+    ``--install-to <host>`` copied it into the host skills root
+    (``~/.codex/skills/spec.json``), next to the evolved skills, carrying the
+    demo directory's local absolute paths. Only a top-level ``spec.json`` whose
+    JSON names this run's own ``target`` is dropped; any other file stays.
+    """
+    import dataclasses
+
+    text = result.state.get("spec.json") if isinstance(result.state, dict) else None
+    if spec.kind != "skill_library" or not isinstance(text, str):
+        return result
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return result
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return result
+
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+    if _norm(obj["target"]) != _norm(str(spec.target)):
+        return result
+    state = {k: v for k, v in result.state.items() if k != "spec.json"}
+    return dataclasses.replace(result, state=state)
+
+
 def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str] = None,
                   dry_run: bool = False, backup: bool = True,
-                  check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                  check_write: Optional[Callable[[str, str], Any]] = None,
+                  host_install: bool = False) -> Dict[str, Any]:
     run_id = resolve_run_id(run_id, store=store) or run_id
     rd = runstore.get(run_id, store=store)
     result = rd.result()
@@ -4150,6 +4523,8 @@ def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str]
         return {"written": [dest], "unchanged": [], "backup": saved, "noop": False,
                 "dest": dest}
     _refuse_dest_link(dest, dest)
+    if host_install:
+        result = _without_run_spec(result, spec)
     # `_write_to`'s plan has no way to say "dest did not exist", so a deleted
     # target came back as an ordinary `written`/`backup: []`/`noop: false` and
     # read like an in-place update; a recreated root is also the one case with
@@ -4196,7 +4571,8 @@ def _backup_slot(dest: str) -> str:
 
 def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                        backup: bool = True,
-                       check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                       check_write: Optional[Callable[[str, str], Any]] = None,
+                       skip_top: Sequence[str] = ()) -> Dict[str, Any]:
     """Install an artifact that lives on disk, not in the run store (#533).
 
     ``agentdescent campaign`` leaves its best artifact in a workspace copy and
@@ -4344,6 +4720,8 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
             return False
 
     planned = _files(src, refuse_symlinks=True)
+    if skip_top:
+        planned = [rel for rel in planned if rel not in skip_top]
     unchanged = [rel for rel in planned
                  if _same(os.path.join(src, rel), os.path.join(dest, rel))]
     changed = [rel for rel in planned if rel not in set(unchanged)]
@@ -5656,6 +6034,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         if a.dry_run:
             est = estimate_campaign(spec, sessions=a.sessions,
                                     rounds=a.rounds, algorithm=a.algorithm)
+            from .campaign import _arm as _campaign_arm
+            _warn_arm_reflector_mismatch([(
+                None, _campaign_arm(spec, str(spec.target), index=0,
+                                    algorithm=a.algorithm, rounds=a.rounds))])
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -5670,6 +6052,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
             workdir=a.workdir, keep_ledgers=a.keep_ledgers)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    from .campaign import _arm as _campaign_arm
+    _warn_arm_reflector_mismatch([(
+        None, _campaign_arm(spec, str(spec.target), index=0,
+                            algorithm=a.algorithm, rounds=a.rounds))])
     # The campaign keeps no run id, so the way back to the user's file is
     # `apply --from` (#533). Print it ready to copy, dry-run first.
     original = os.path.abspath(os.path.expanduser(str(spec.target)))
@@ -5700,6 +6086,17 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         print(f"  rm -rf {shlex.quote(report.workspace)}   when you are done")
     return 0 if report.stopped_reason != "error" else 1
 
+
+def _warn_tournament_arms(spec: EvolveSpec, a: argparse.Namespace) -> None:
+    from .tournament import _arm_spec
+
+    names = list(dict.fromkeys(str(name) for name in a.algorithm))
+    _warn_arm_reflector_mismatch([
+        (name, _arm_spec(spec, name, 0, rounds=a.rounds,
+                         max_seconds=a.max_seconds))
+        for name in names])
+
+
 def cmd_tournament(a: argparse.Namespace) -> int:
     """``agentdescent tournament`` -- run one spec under several algorithms."""
     from .tournament import estimate_tournament, run_tournament
@@ -5710,6 +6107,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             est = estimate_tournament(
                 spec, a.algorithm, seeds=a.seed or [0], rounds=a.rounds,
                 max_seconds=a.max_seconds)
+            _warn_tournament_arms(spec, a)
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -5725,6 +6123,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             keep_repos=a.keep)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    _warn_tournament_arms(spec, a)
     if a.json:
         _out(report.to_dict(), as_json=True)
         return 0 if report.winner is not None else 1

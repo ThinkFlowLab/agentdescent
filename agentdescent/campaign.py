@@ -24,7 +24,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import algorithms as _algorithms
 from .evolvespec import EvolveSpec, SpecError, compose, estimate
@@ -109,12 +109,34 @@ def _apply(result: Any, target: str, kind: str) -> None:
         result.write_to(target, backup=False)
 
 
+def _named_arm_algorithm(spec: EvolveSpec, name: str) -> Any:
+    """The ``algorithm`` a named arm runs under.
+
+    A named arm replaces the method, and with it the spec's params, because
+    params belong to the algorithm that declared them. When the arm names the
+    algorithm the spec already runs (under its registered name or an alias),
+    the spec's own ``algorithm`` is kept, params included, so the arm measures
+    the same recipe as ``default`` and as ``evolve`` / ``--algorithm`` (which
+    keeps the spec's params when the name is unchanged).
+    """
+    current = spec.algorithm
+    current_name = current.get("name") if isinstance(current, Mapping) else current
+    if isinstance(current_name, str):
+        try:
+            if (_algorithms.get(current_name).name
+                    == _algorithms.get(name, where="arm").name):
+                return copy.deepcopy(current)
+        except _algorithms.AlgorithmError:
+            pass
+    return name
+
+
 def _arm(spec: EvolveSpec, target: str, *, index: int, algorithm: Optional[str],
          rounds: Optional[int]) -> EvolveSpec:
     arm = copy.deepcopy(spec)
     arm.target = target
     if algorithm is not None and algorithm != "default":
-        arm.algorithm = algorithm
+        arm.algorithm = _named_arm_algorithm(spec, algorithm)
     evolve = dict(getattr(arm, "evolve", None) or {})
     # Keep the split's seed fixed across sessions: `shuffle` derives the
     # held-out split from it, so changing it would make session rewards

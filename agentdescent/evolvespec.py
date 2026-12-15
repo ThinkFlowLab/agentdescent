@@ -58,13 +58,14 @@ from .agents import Completion, Usage, WorkspaceAgent
 from .aggregator import AggregatorConfig
 from .evolution import (MIN_HELD_OUT, EvolutionResult, SeededAppendRules, SingleSlot, Task, evolve,
                         held_out_size, reflector, small_held_out_message, tasks_from)
-from .filetree import TreeSpec, load_tree
+from .filetree import TreeError, TreeSpec, load_tree
 from .fusion import reflective_merge
 from .governance import HARNESS_BLAST_RADIUS, SKILL_BLAST_RADIUS
 from .policies import Policies
 from .rewards import SCORERS, command_scorer, scorer
 from .runners import code_runner, gated_reward, tree_runner
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
+                        nested_skill_folders, nested_skill_note,
                         parse_skill_frontmatter, skill_names_in_library,
                         validate_skill_library, validate_skill_tree)
 from .staleness import get_policy
@@ -1411,8 +1412,31 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
                         **(ov.agg_config if ov else {})}
         cfg = build_agg_config(spec, **agg_defaults)
+        # The spec has no `max_file_bytes` field, so the per-file cap a spec
+        # loads under follows the trust region it runs with: a file up to
+        # `agg_config.trust_region_chars` can be loaded and changed, and a
+        # larger one could never be changed. The Python `TreeSpec` default
+        # (28_000) stays for library callers; it had grown smaller than the
+        # shipped plugin skill, which `plan` then refused (#1413).
+        tspec = replace(tspec, max_file_bytes=max(tspec.max_file_bytes,
+                                                  cfg.trust_region_chars))
         tspec.validate_against(cfg.trust_region_chars)
-        tree = load_tree(path, tspec)
+        try:
+            tree = load_tree(path, tspec)
+        except TreeError as e:
+            msg = str(e)
+            if "max_file_bytes=" in msg:
+                msg = msg.replace(
+                    "Add them to TreeSpec(exclude=...) to declare them outside the "
+                    "artifact, or raise max_file_bytes.",
+                    "A spec cannot set the per-file cap directly: the file is over "
+                    f"`agg_config.trust_region_chars` ({cfg.trust_region_chars:,}), so "
+                    "no diff touching it could be accepted either. Raise "
+                    "`agg_config.trust_region_chars` in the spec above the file's "
+                    "size, or split the file / move it out of the target "
+                    "(TreeSpec(exclude=...) is Python-only).")
+                raise SpecError(msg) from e
+            raise
         frozen = list(spec.frozen)
         if spec.kind == "agent_code" and not frozen:
             frozen = ["tests/**", "conftest.py"]
@@ -1426,7 +1450,17 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         validators: List[Any] = []
         if spec.kind == "skill_dir" and spec.validate_skill:
             initial_errors = validate_skill_tree(tree)
-            if initial_errors:
+            nested = (nested_skill_folders(p for p, body in tree.items()
+                                           if body is not None)
+                      if initial_errors == ["missing-skill-md"] else [])
+            if nested:
+                # No root SKILL.md, but skills sit below it (a host skills root,
+                # a host root, the Grok Bot scaffold): "fix the frontmatter"
+                # points at a frontmatter that does not exist (#1417).
+                notes.append(
+                    nested_skill_note(str(spec.target), nested)
+                    + "; the SKILL.md structural gate is off for this run")
+            elif initial_errors:
                 notes.append(
                     "kind='skill_dir': the initial tree is not a valid Agent Skill "
                     f"({', '.join(initial_errors)}), so the SKILL.md structural gate "

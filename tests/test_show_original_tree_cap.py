@@ -12,6 +12,17 @@ from agentdescent import cli
 
 from tests.test_runstore_cli import _cli, store  # noqa: F401  (fixture)
 
+
+@pytest.fixture
+def stub_codex(tmp_path, monkeypatch):
+    """A `codex` on PATH: the plugin host check needs the binary, and CI has none."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "codex"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHIPPED_SKILL = os.path.join(REPO, "integrations", "claude-code", "skills", "agentdescent")
 OFFLINE = {"agent": {"ref": "agentdescent.demo:offline_agent"},
@@ -53,12 +64,12 @@ def _unchanged_added(out, payload):
 
 
 @pytest.mark.parametrize("kind", ["skill_dir", "plugin"])
-def test_show_on_the_shipped_skill_or_plugin_shows_the_real_diff(tmp_path, store, kind):
+def test_show_on_the_shipped_skill_or_plugin_shows_the_real_diff(tmp_path, store, kind,
+                                                                 stub_codex):
     if kind == "skill_dir":
         target, extra = _skill(tmp_path), {}
     else:
-        # The Codex bundle `install codex` writes; its plugin host needs no
-        # `codex` on PATH, unlike Claude Code's.
+        # The Codex bundle `install codex` writes.
         home = tmp_path / "H"
         code, out = _cli("install", "codex", "--home", str(home))
         assert code == 0, out

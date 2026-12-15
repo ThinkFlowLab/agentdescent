@@ -3760,6 +3760,49 @@ def _usage_failures(result: Any) -> Optional[Dict[str, Any]]:
     return {"calls": calls, "failures": failures, "tokens": tokens}
 
 
+def _show_tree_spec(spec: EvolveSpec) -> Any:
+    """The ``TreeSpec`` the run loaded its tree with (#1427).
+
+    Rebuilt from the stored spec the way ``compose`` builds it, including the
+    algorithm's ``agg_config`` defaults when the spec names an algorithm. If
+    the algorithm can no longer be built, the spec's own ``agg_config`` decides.
+    """
+    from .evolvespec import _build_algorithm, _parse_algorithm, spec_tree_spec
+    ov = None
+    if spec.algorithm is not None:
+        try:
+            chosen = _parse_algorithm(spec)
+            if chosen is not None:
+                # A placeholder reflection model: some algorithms refuse to
+                # build without one, and building never calls it.
+                ov = _build_algorithm(chosen, spec, lambda *a, **k: "", [])
+        except Exception:  # noqa: BLE001 - show still diffs with the spec's own cap
+            ov = None
+    return spec_tree_spec(spec, ov)[0]
+
+
+_TREESPEC_API_ADVICE = ("Add them to TreeSpec(exclude=...) to declare them outside the "
+                        "artifact, or raise max_file_bytes.")
+
+
+def _show_diff_note(spec: EvolveSpec, e: Exception) -> str:
+    """Why `show` could not read the original, in terms a spec can act on (#1427)."""
+    msg = str(e)
+    if _TREESPEC_API_ADVICE in msg:
+        try:
+            cap = _show_tree_spec(spec).max_file_bytes
+        except Exception:  # noqa: BLE001
+            cap = None
+        fix = (f"Raise `agg_config.trust_region_chars` in the spec above the file's "
+               f"size" + (f" (the original is read with a per-file cap of {cap:,})"
+                          if cap else "")
+               + ", or split the file / move it out of the target "
+               "(TreeSpec(exclude=...) is Python-only).")
+        msg = msg.replace(_TREESPEC_API_ADVICE, fix)
+    return (f"could not read original {spec.target}: {msg}\n"
+            "The diff below is against an empty original, so unchanged files "
+            "may appear as newly added.")
+
 def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
                  max_chars: int = 40_000) -> Dict[str, Any]:
     run_id = resolve_run_id(run_id, store=store) or run_id
@@ -3862,9 +3905,15 @@ def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
     if diff:
         from .filetree import load_tree
         try:
-            before = load_tree(spec.target)
+            # Read the original the way the run did: the same TreeSpec
+            # `compose` builds, with the per-file cap following the spec's
+            # trust region (#1413). The library default (28,000) is below the
+            # shipped AgentDescent SKILL.md, so `show` could not read the
+            # original of a run on the shipped skill or plugin and diffed
+            # against an empty tree (#1427).
+            before = load_tree(spec.target, _show_tree_spec(spec))
         except Exception as e:  # noqa: BLE001 - the original may have moved
-            before, payload["diff_note"] = {}, f"could not read original {spec.target}: {e}"
+            before, payload["diff_note"] = {}, _show_diff_note(spec, e)
         payload["diff"] = _tree_diff(before, result.state)[:max_chars]
         # The call `apply` makes for a tree, with only `dry_run` differing:
         # `_write_to` checks the destination, every written leaf and the
@@ -3919,6 +3968,10 @@ def cmd_show(a: argparse.Namespace) -> int:
             print(line)
     if "rendered" in payload:
         print("\n" + payload["rendered"])
+    # The diff below is against an empty tree when the original could not be
+    # read, so say so before it; only `--json` / MCP carried this (#1427).
+    if payload.get("diff_note"):
+        print("\nnote: " + payload["diff_note"])
     if payload.get("diff"):
         print("\n" + payload["diff"])
     elif "files" in payload:

@@ -1282,6 +1282,31 @@ def _json_knobs(params: Mapping[str, Any]) -> List[str]:
     return out
 
 
+def spec_tree_spec(spec: EvolveSpec, ov: Any = None) -> Tuple["TreeSpec", AggregatorConfig]:
+    """The ``TreeSpec`` (and aggregator config) ``compose`` loads a spec's tree with.
+
+    A host plugin also takes the code extensions. The spec has no
+    ``max_file_bytes`` field, so the per-file cap a spec loads under follows the
+    trust region it runs with: a file up to ``agg_config.trust_region_chars``
+    can be loaded and changed, and a larger one could never be changed. The
+    Python ``TreeSpec`` default (28_000) stays for library callers; it had grown
+    smaller than the shipped plugin skill, which ``plan`` then refused (#1413).
+    ``ov`` is the algorithm's overrides when the spec names an algorithm.
+    ``show`` reads the original tree with the same spec, so it sees the files
+    the run saw (#1427).
+    """
+    tspec = TreeSpec()
+    if resolve_kind(spec.kind) == "plugin":
+        tspec = replace(tspec, include=tuple(tspec.include) + (
+            "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.jsx", "**/*.tsx"))
+    agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
+                    **(ov.agg_config if ov else {})}
+    cfg = build_agg_config(spec, **agg_defaults)
+    tspec = replace(tspec, max_file_bytes=max(tspec.max_file_bytes,
+                                              cfg.trust_region_chars))
+    return tspec, cfg
+
+
 def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
             on_round: Optional[Callable] = None, repo_path: Optional[str] = None,
             workspace_root: Optional[str] = None, sandbox_pool: Any = None,
@@ -1405,21 +1430,8 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         # with every other kind and `load_tree` *raises* on a file it matches
         # but cannot represent. A skill directory that happens to carry a
         # minified bundle works today and would start failing outright.
-        tspec = TreeSpec()
-        if spec.kind == "plugin":
-            tspec = replace(tspec, include=tuple(tspec.include) + (
-                "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.jsx", "**/*.tsx"))
-        agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
-                        **(ov.agg_config if ov else {})}
-        cfg = build_agg_config(spec, **agg_defaults)
-        # The spec has no `max_file_bytes` field, so the per-file cap a spec
-        # loads under follows the trust region it runs with: a file up to
-        # `agg_config.trust_region_chars` can be loaded and changed, and a
-        # larger one could never be changed. The Python `TreeSpec` default
-        # (28_000) stays for library callers; it had grown smaller than the
-        # shipped plugin skill, which `plan` then refused (#1413).
-        tspec = replace(tspec, max_file_bytes=max(tspec.max_file_bytes,
-                                                  cfg.trust_region_chars))
+        # (#1413: the per-file cap follows the trust region; see spec_tree_spec.)
+        tspec, cfg = spec_tree_spec(spec, ov)
         tspec.validate_against(cfg.trust_region_chars)
         try:
             tree = load_tree(path, tspec)

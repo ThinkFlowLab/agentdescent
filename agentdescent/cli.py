@@ -4336,6 +4336,46 @@ def _run_is_text_artifact(run_id: Optional[str], *,
     return rid if spec.kind in ("text", "policy_slot") else None
 
 
+def _run_kind_is_plugin(run_id: Optional[str], *,
+                        store: Optional[str] = None) -> Optional[str]:
+    """The resolved id when ``run_id`` names a ``kind: plugin`` run."""
+    if not run_id:
+        return None
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+        kind = resolve_kind(spec.kind)
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return None
+    return rid if kind == "plugin" else None
+
+
+def _refuse_plugin_host_install(install_to: str, rid: str, *,
+                                cli_flags: bool) -> None:
+    """Refuse a ``kind: plugin`` run bound for an ``--install-to`` root.
+
+    ``--install-to`` names a host skills root, a directory of skill folders. A
+    plugin run's tree is a whole host bundle (``config.toml`` and ``prompts/``
+    for Codex, ``command/`` for OpenCode, ``.claude-plugin/`` and ``hooks/`` for
+    Claude Code), whose keys are relative to the bundle root, not a skill. It
+    was written as it is into the skills root, exit 0: ``~/.codex/skills``
+    got ``config.toml`` and ``prompts/`` beside the host's skills. The Grok Bot
+    hint listed the same bundle files as files to save as a user skill. Plain
+    ``apply <run_id>`` writes the bundle back to its own target.
+    """
+    if cli_flags:
+        raise runstore.RunStoreError(
+            f"{rid} evolved a kind=plugin bundle, and --install-to {install_to!r} "
+            "names a host skills root, which holds skill directories, not a "
+            "plugin bundle; run `agentdescent apply " + rid + "` to write it back "
+            "to the plugin target, or pass --to <plugin dir>")
+    raise runstore.RunStoreError(
+        f"run {rid} evolved a kind=plugin bundle, and install_to {install_to!r} "
+        "names a host skills root, which holds skill directories, not a "
+        "plugin bundle; call apply with this run_id and no install_to to write "
+        "it back to the plugin target, or pass to=<plugin dir>")
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -4370,6 +4410,10 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                     install_to,
                     f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
                     cli_flags=cli_flags)
+            plugin_rid = _run_kind_is_plugin(run_id, store=store)
+            if plugin_rid:
+                _refuse_plugin_host_install(install_to, plugin_rid,
+                                            cli_flags=cli_flags)
         raise GrokBotInstallError(
             _grok_bot_apply_message(
                 run_id=run_id, source=source, store=store, home=home)) from None
@@ -4399,6 +4443,10 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 install_to,
                 f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
                 cli_flags=cli_flags)
+        plugin_rid = _run_kind_is_plugin(run_id, store=store)
+        if plugin_rid:
+            _refuse_plugin_host_install(install_to, plugin_rid,
+                                        cli_flags=cli_flags)
         dest = _skill_dir_install_dest(run_id, dest, store=store)
     host_install = bool(install_to and dest and not source)
     if not run_id:

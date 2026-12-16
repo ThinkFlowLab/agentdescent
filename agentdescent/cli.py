@@ -1862,6 +1862,17 @@ def write_starter_spec(
         host_note = detect_plugin_host(path)[1]
         if host_note:
             report.append(("warning", host_note))
+        dsh_target = os.path.expanduser(path)
+        if (spec.get("host") == "dsh" and os.path.isdir(dsh_target)
+                and not os.path.isfile(os.path.join(dsh_target, "package.json"))):
+            # Same pointer `plan` refuses with, said when the spec is written (#1432).
+            skill = os.path.join(path.rstrip("/") or path, "skills", "agentdescent")
+            report.append(("warning", (
+                f"kind=plugin: target {path!r} has \"host\": \"dsh\" but no "
+                f"`package.json`, so it is not a dsh plugin package and `plan` "
+                f"will refuse it; point `target` at a dsh plugin package such as "
+                f"`integrations/dsh-agentdescent`, or evolve the installed skill "
+                f"as `kind: skill_dir` with target {skill!r}")))
     if spec["kind"] == "text":
         from .evolvespec import looks_like_path_target
         if looks_like_path_target(path) and not os.path.isfile(os.path.expanduser(path)):
@@ -2241,6 +2252,35 @@ def _bare_opencode_gateway_messages(spec: EvolveSpec) -> List[str]:
     ]
 
 
+def _dsh_plugin_package_messages(spec: EvolveSpec) -> List[str]:
+    """Hard-fail when a ``kind: plugin``, ``host: dsh`` target is not a dsh plugin package (#1432).
+
+    ``install dsh`` writes the harness home ``~/.dsh`` (``cordis.patch.yml`` +
+    ``skills/agentdescent/``), which ``init --kind plugin`` detects as
+    ``host: dsh``. The dsh rollout setup runs ``pnpm install`` inside the
+    candidate, so a target without ``package.json`` failed every rollout in
+    setup with ``ERR_PNPM_NO_PKG_MANIFEST`` and the run ended ``0.000``.
+    Only ``package.json`` presence is checked, so a package pnpm rejects for
+    another reason still fails in its own gate. A missing target keeps the
+    existing "does not exist" error.
+    """
+    if spec.kind != "plugin" or spec.host != "dsh":
+        return []
+    target = str(spec.target)
+    path = os.path.expanduser(target)
+    if not os.path.isdir(path) or os.path.isfile(os.path.join(path, "package.json")):
+        return []
+    skill = os.path.join(target.rstrip("/") or target, "skills", "agentdescent")
+    return [
+        f"host: `dsh` loads a dsh plugin package, and target {target!r} has no "
+        f"`package.json` (the harness home `agentdescent install dsh` writes is "
+        f"not a plugin package), so every rollout would fail in setup with "
+        f"ERR_PNPM_NO_PKG_MANIFEST; point `target` at a dsh plugin package such "
+        f"as `integrations/dsh-agentdescent`, or evolve the installed skill as "
+        f"`kind: skill_dir` with target {skill!r}"
+    ]
+
+
 def require_cli_on_path(spec: EvolveSpec) -> None:
     """Refuse evolve/MCP start when a CLI binary the run needs is missing
     (#346; the plugin ``host`` too, #368).
@@ -2249,7 +2289,8 @@ def require_cli_on_path(spec: EvolveSpec) -> None:
     before ``runstore.create`` / ``launch``.
     """
     msgs = (_missing_cli_messages(spec) + _placeholder_messages(spec)
-            + _bare_opencode_gateway_messages(spec))
+            + _bare_opencode_gateway_messages(spec)
+            + _dsh_plugin_package_messages(spec))
     if msgs:
         raise SpecError("; ".join(msgs))
 
@@ -2769,6 +2810,7 @@ def _plan_payload(comp, spec: EvolveSpec, *,
     hard_errors.extend(_missing_cli_messages(spec))
     hard_errors.extend(_placeholder_messages(spec))
     hard_errors.extend(_bare_opencode_gateway_messages(spec))
+    hard_errors.extend(_dsh_plugin_package_messages(spec))
     est = estimate(comp, usd_per_call=usd_per_call)
     budget_warn = budget_round_overshoot_warning(est, budget_usd, usd_per_call)
     if budget_warn and budget_warn not in warnings:

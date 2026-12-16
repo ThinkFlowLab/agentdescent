@@ -37,6 +37,7 @@ reproduces, so a result is never read as more than it is.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -250,6 +251,8 @@ _BUILTIN_NAMES: set = set()
 ENTRY_POINT_GROUP = "agentdescent.algorithms"
 _EXTERNAL_ERRORS: Dict[str, str] = {}
 _external_loaded = False
+_external_loading_thread: Optional[int] = None
+_EXTERNAL_LOCK = threading.Lock()
 
 #: Documented ``examples/`` research-port slugs that are *not* named Algorithm
 #: cards. ``algorithms show`` / ``run`` / MCP describe only accept registered
@@ -507,6 +510,8 @@ def resolve_params(algorithm: Algorithm, params: Optional[Mapping[str, Any]], *,
 
 _loaded = False
 _load_error: Optional[BaseException] = None
+_loading_thread: Optional[int] = None
+_LOAD_LOCK = threading.Lock()
 
 
 def _load_builtin() -> None:
@@ -515,17 +520,32 @@ def _load_builtin() -> None:
     A failure is remembered and raised again on every later call: retrying would
     hit a half-populated registry (``already registered``) and bury the real
     error under a confusing one."""
-    global _loaded, _load_error
+    global _loaded, _load_error, _loading_thread
     if _load_error is not None:
         raise _load_error
-    if not _loaded:
-        _loaded = True
+    if _loaded:
+        return
+    if _loading_thread == threading.get_ident():
+        return          # re-entered from the builtin import itself
+    # Another thread may be importing ``builtin`` right now. It used to see
+    # ``_loaded`` already set and read a registry that was still empty or
+    # half filled, so concurrent first calls (MCP tool calls run in parallel)
+    # answered ``available: []``. Wait for that load to finish instead.
+    with _LOAD_LOCK:
+        if _load_error is not None:
+            raise _load_error
+        if _loaded:
+            return
+        _loading_thread = threading.get_ident()
         try:
             from . import builtin  # noqa: F401  (registers on import)
             _BUILTIN_NAMES.update(_REGISTRY)
         except BaseException as e:
             _load_error = e
             raise
+        finally:
+            _loading_thread = None
+            _loaded = True
 
 
 def _load_external() -> None:
@@ -537,10 +557,23 @@ def _load_external() -> None:
     entry point loads to an :class:`Algorithm` (or a zero-argument callable
     returning one) and its name must match the entry point name.
     """
-    global _external_loaded
+    global _external_loaded, _external_loading_thread
     if _external_loaded:
         return
-    _external_loaded = True
+    if _external_loading_thread == threading.get_ident():
+        return          # re-entered from an entry point's own import
+    with _EXTERNAL_LOCK:
+        if _external_loaded:
+            return
+        _external_loading_thread = threading.get_ident()
+        try:
+            _load_external_points()
+        finally:
+            _external_loading_thread = None
+            _external_loaded = True
+
+
+def _load_external_points() -> None:
     from importlib import metadata
 
     try:

@@ -231,6 +231,25 @@ def test_a_failed_create_does_not_leave_a_workspace_behind(tmp_path, monkeypatch
     assert os.listdir(tmp_path) == [], "a failed acquire kept its directory"
 
 
+def test_a_failed_setup_after_create_terminates_the_remote(tmp_path, monkeypatch):
+    """If create succeeds but set_tags/make_directory fails, terminate the
+    remote: without a started tag, reap would not reclaim it."""
+    real_create = FakeSandboxClass.create
+
+    def create_then_fail_tags(app=None, **kwargs):
+        remote = real_create(app=app, **kwargs)
+        def boom(tags):
+            raise RuntimeError("tags rejected")
+        remote.set_tags = boom
+        return remote
+
+    monkeypatch.setattr(FakeSandboxClass, "create", staticmethod(create_then_fail_tags))
+    with pytest.raises(RuntimeError, match="tags rejected"):
+        provider().acquire(SandboxSpec(workspace_root=str(tmp_path)))
+    assert FakeSDK.remotes and FakeSDK.remotes[0].terminated
+    assert os.listdir(tmp_path) == [], "a failed acquire kept its directory"
+
+
 def test_release_terminates_and_never_raises(tmp_path):
     p = provider()
     sb = p.acquire(SandboxSpec(workspace_root=str(tmp_path)))

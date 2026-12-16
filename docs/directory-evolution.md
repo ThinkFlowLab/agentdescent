@@ -273,7 +273,7 @@ questions with different answers. Both are on the [Sandboxes](sandboxes.md) page
   and one ceiling shared by rollouts and the gate;
 * [one ceiling across processes](sandboxes.md#one-ceiling-across-processes), read
   from the lease directory rather than from a server;
-* [three isolation levels](sandboxes.md#isolation-strength-three-levels) — a
+* [four isolation levels](sandboxes.md#isolation-strength-four-levels) — a
   trimmed environment is **not** a boundary; `ContainerProvider` is.
 
 ```python

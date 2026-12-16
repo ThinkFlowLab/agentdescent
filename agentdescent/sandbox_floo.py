@@ -224,6 +224,7 @@ class FlooProvider:
 
     def acquire(self, spec: SandboxSpec) -> FlooSandbox:
         ws = tempfile.mkdtemp(prefix=_WS_PREFIX, dir=spec.workspace_root)
+        remote = None
         try:
             lease_id = uuid.uuid4().hex
             with _sdk_env():
@@ -236,6 +237,13 @@ class FlooProvider:
                                  "agentdescent.started": str(int(time.time()))})
                 remote.filesystem.make_directory(FLOO_WORKDIR)
         except Exception:
+            # Create may have succeeded before set_tags / make_directory
+            # failed; without a started tag, reap will not reclaim it.
+            if remote is not None:
+                try:
+                    remote.terminate()
+                except Exception:
+                    pass
             shutil.rmtree(ws, ignore_errors=True)
             raise
         self._n += 1

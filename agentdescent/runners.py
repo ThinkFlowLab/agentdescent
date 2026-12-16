@@ -504,6 +504,9 @@ PLUGIN_HOSTS["opencode"] = PluginHost(
     entrypoint=["opencode", "run"],
     setup=["sh", "-c", "mkdir -p .opencode .config/opencode && "
                        "if [ -d {plugin_dir}/skills ]; then cp -r {plugin_dir}/skills .opencode/; fi && "
+                       # `install opencode` writes the singular skill/ (#1431).
+                       "if [ -d {plugin_dir}/skill ]; then mkdir -p .opencode/skills && "
+                       "cp -r {plugin_dir}/skill/. .opencode/skills/; fi && "
                        "if [ -f {plugin_dir}/opencode.jsonc ]; then "
                        "cp {plugin_dir}/opencode.jsonc .config/opencode/opencode.jsonc; fi"],
     validate=["sh", "-c", "if [ -f {plugin_dir}/opencode.jsonc ]; then "

@@ -805,7 +805,7 @@ validate gate, then runs the host CLI on the task:
 
 | `claude_code` | `claude -p --plugin-dir <plugin> --strict-mcp-config` | `claude plugin validate <plugin>` | the same command |
 | `codex` | skills copied to `.agents/skills/`, `config.toml` to `.codex/` | the TOML parses | `codex exec --sandbox workspace-write --skip-git-repo-check "<task>"` |
-| `opencode` | skills copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
+| `opencode` | skills from `skills/` and from `skill/` (the layout `install opencode` writes) copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
 
 A failing gate scores 0 in-band and its text is what the reflector reads, so
 "the plugin no longer registers its tool" is a learning signal, not a crashed

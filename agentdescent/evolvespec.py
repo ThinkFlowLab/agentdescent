@@ -1472,6 +1472,14 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
                 notes.append(
                     nested_skill_note(str(spec.target), nested)
                     + "; the SKILL.md structural gate is off for this run")
+                try:
+                    from .cli import guessed_plugin_bundle_note
+
+                    bundle_note = guessed_plugin_bundle_note(str(spec.target), spec.kind)
+                except Exception:  # noqa: BLE001 - a hint must never fail a plan
+                    bundle_note = None
+                if bundle_note:
+                    notes.append(bundle_note)
             elif initial_errors:
                 notes.append(
                     "kind='skill_dir': the initial tree is not a valid Agent Skill "

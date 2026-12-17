@@ -514,6 +514,35 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
         f"{hosts} if that is wrong")
 
 
+def guessed_plugin_bundle_note(path: str, kind: str) -> Optional[str]:
+    """Say a guessed ``skill_dir`` target is laid out as a Codex / OpenCode plugin bundle.
+
+    ``guess_kind`` reads only ``.claude-plugin/`` and ``cordis.patch.yml`` as a
+    plugin, so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode
+    bundle (``skill/`` + ``opencode.json(c)``) is guessed ``skill_dir`` and the
+    #1417 note points at the skill inside it, without saying that
+    ``--kind plugin`` evolves the bundle. The guessed kind stays as it is: a
+    host root such as ``~/.codex`` has the same layout (#1417). Only a host that
+    the layout names on its own counts; an ambiguous layout gets no note.
+    """
+    if kind != "skill_dir":
+        return None
+    p = os.path.expanduser(path)
+    if not os.path.isdir(p):
+        return None
+    host, host_note = detect_plugin_host(p)
+    if host not in ("codex", "opencode") or host_note is not None:
+        return None
+    if not nested_skills_on_disk(path):
+        return None
+    article = "a Codex" if host == "codex" else "an OpenCode"
+    return (f"kind='skill_dir': {path} has the layout of {article} plugin "
+            f"bundle; to evolve the bundle as a plugin instead, write the spec "
+            f"with --kind plugin (`init` / `algorithms run`; MCP "
+            f"algorithm_spec: kind=\"plugin\"), which writes "
+            f"\"host\": \"{host}\"")
+
+
 def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] = None,
                  agent: Optional[str] = None,
                  agent_explicit: bool = False, model: Optional[str] = None,
@@ -1886,6 +1915,11 @@ def write_starter_spec(
             from .skillspec import nested_skill_note
 
             report.append(("warning", nested_skill_note(path, nested)))
+    if kind is None:
+        # A Codex / OpenCode bundle is guessed skill_dir; name --kind plugin.
+        bundle_note = guessed_plugin_bundle_note(path, spec["kind"])
+        if bundle_note:
+            report.append(("warning", bundle_note))
     if spec["kind"] == "plugin":
         host_note = detect_plugin_host(path)[1]
         if host_note:

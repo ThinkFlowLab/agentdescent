@@ -235,7 +235,10 @@ the `host` CLI is checked on its own: it comes from the plugin's format (a
 `.claude-plugin/` tree needs `claude`), so an installed `agent` does not make
 a missing host pass, and `plan`, `evolve` and MCP `start` refuse it by name.
 `init`, `algorithms run` and MCP `algorithm_spec` read that format from the
-directory: `.claude-plugin/` is `claude_code`, `cordis.patch.yml` or a
+directory: `.claude-plugin/` is `claude_code` (or `codex` when the package is
+inside Codex's plugin directory, `$CODEX_HOME/plugins/` or
+`~/.codex/plugins/`, where `codex plugin add` installs the same package;
+#1437), `cordis.patch.yml` or a
 `package.json` with a `dsh` key is `dsh`, `config.toml` or `.codex/` is
 `codex`, and `opencode.json` / `opencode.jsonc`, `.opencode/` or a singular
 `skill/` directory is `opencode`. With no marker the spec keeps `"host": "dsh"`;

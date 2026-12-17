@@ -430,6 +430,30 @@ def guess_kind(path: str) -> str:
     return "skill_dir"
 
 
+def _in_codex_plugin_dir(path: str) -> bool:
+    """Whether ``path`` lies under Codex's plugin directory (#1437).
+
+    Codex installs the shared Claude Code package (``integrations/claude-code``,
+    with ``.claude-plugin/``) under ``$CODEX_HOME/plugins/`` or
+    ``~/.codex/plugins/`` (``plugins/cache/<marketplace>/<plugin>/<version>``).
+    """
+    target = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    roots = []
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        roots.append(codex_home)
+    roots.append(os.path.join(os.path.expanduser("~"), ".codex"))
+    for root in roots:
+        plugins = os.path.realpath(os.path.abspath(
+            os.path.join(os.path.expanduser(root), "plugins")))
+        try:
+            if os.path.commonpath([target, plugins]) == plugins and target != plugins:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
     """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
 
@@ -439,7 +463,9 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
     (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
     for ``dsh``. The layout is read from the markers each host uses:
 
-    - ``.claude-plugin/`` -> ``claude_code``
+    - ``.claude-plugin/`` -> ``claude_code``, or ``codex`` when the package is
+      inside Codex's plugin directory (``$CODEX_HOME/plugins/`` or
+      ``~/.codex/plugins/``), where Codex installs the same format (#1437)
     - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
     - ``config.toml`` or ``.codex/`` -> ``codex``
     - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
@@ -452,7 +478,9 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
     p = os.path.expanduser(path)
     found: List[str] = []
     if os.path.exists(os.path.join(p, ".claude-plugin")):
-        found.append("claude_code")
+        # Codex installs this same package from its marketplace, so a copy
+        # under Codex's plugin directory is a Codex plugin (#1437).
+        found.append("codex" if _in_codex_plugin_dir(p) else "claude_code")
     dsh_pkg = False
     if os.path.isfile(os.path.join(p, "package.json")):
         try:
@@ -1902,7 +1930,9 @@ def write_starter_spec(
         # not run it, so say so here rather than only at `plan` (#368).
         report.append(("warning", f"this plugin's host `{host}` needs `{_CLI_BINARIES[host]}` "
                        f"on PATH to load it and run rollouts, and it is not there; "
-                       f"`plan` will refuse until it is installed"))
+                       f"`plan` will refuse until it is installed"
+                       + _codex_shared_format_hint(host, doctor_report()["agent_clis"])
+                       ))
     if follow_up == "plan":
         if spec["kind"] == "policy_slot":
             problems = spec["data"]["problems"]
@@ -2123,6 +2153,19 @@ _CLI_BINARIES = {
 }
 
 
+def _codex_shared_format_hint(host: str, clis: Mapping[str, Any]) -> str:
+    """Name ``host: codex`` when a Claude Code plugin could run under Codex (#1437).
+
+    Codex reads the Claude Code plugin format, so a ``.claude-plugin/`` package
+    runs with ``"host": "codex"``. Only said when the host is ``claude_code``,
+    ``claude`` is missing and ``codex`` is on PATH.
+    """
+    if host == "claude_code" and not clis.get("claude") and clis.get("codex"):
+        return ('; Codex reads the same plugin format; set "host": "codex" '
+                "to run it with codex")
+    return ""
+
+
 def _missing_cli_messages(spec: EvolveSpec,
                           fields: Optional[Sequence[str]] = None) -> List[str]:
     """Hard-fail messages when a CLI the run will execute is absent from PATH.
@@ -2176,7 +2219,9 @@ def _missing_cli_messages(spec: EvolveSpec,
             out.append(f"host: `{ref}` loads the plugin and runs every rollout, "
                        f"and needs `{binary}` on PATH; install `{binary}` (the "
                        f"host must match the plugin's format, so a different "
-                       f"`agent.ref` does not help); see `agentdescent doctor`")
+                       f"`agent.ref` does not help)"
+                       + _codex_shared_format_hint(ref, clis)
+                       + "; see `agentdescent doctor`")
             continue
         # Directory kinds refuse a plain Completion for `agent` (#791): naming
         # `openai_compatible` here sends the user into `init_agent_mismatch` /

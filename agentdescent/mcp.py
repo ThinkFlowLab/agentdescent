@@ -933,7 +933,9 @@ def _mcp_gate_wording(text: str) -> str:
     ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
     ``require_resume_not_quota_exhausted``, kind-guess hints,
     ``_starter_model_warnings``, ``_placeholder_messages``,
-    ``text_target_dir_message``, ``resolve_kind(..., where="--kind")``,
+    ``text_target_dir_message``, the directory-kind file-target and
+    single-skill ``skill_library`` refusals (#1443/#1444),
+    ``resolve_kind(..., where="--kind")``,
     the init reporter's worker-selection notes/warnings, and the
     explicit-``agent`` refusals from ``init_agent_unknown`` /
     ``init_agent_mismatch`` are shared with the CLI, so a refusal's
@@ -941,7 +943,8 @@ def _mcp_gate_wording(text: str) -> str:
     ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
     `algorithms run` with `--model` / `--base-url```, ``re-run with
     `--model` / `--base-url```, ``that `init` wrote``, ``pass --kind``,
-    ``use --kind skill_dir / skill_library / agent_dir``, ``--kind must
+    ``use --kind skill_dir / skill_library / agent_dir``, ``use --kind text``,
+    ``use --kind skill_dir`` / ``point --kind skill_library``, ``--kind must
     be``, ``override with `--agent <ref>```, ``Run `agentdescent
     doctor` … `--agent <ref>```, ``Export a provider key
     (`agentdescent doctor` …) or pass `--key-env NAME```, ``--agent
@@ -999,6 +1002,13 @@ def _mcp_gate_wording(text: str) -> str:
         # #1323: more specific --kind phrases before the generic `pass --kind`.
         ("use --kind skill_dir / skill_library / agent_dir",
          "pass `kind` as skill_dir, skill_library, or agent_dir"),
+        # #1443 / #1444: starter target checks are shared with the CLI.
+        ("or use --kind text to evolve the file as a single prompt",
+         "or pass `kind` as text to evolve the file as a single prompt"),
+        ("Use --kind skill_dir to evolve this single skill",
+         "Pass `kind` as skill_dir to evolve this single skill"),
+        ("or point --kind skill_library at a parent library directory",
+         "or pass `kind` as skill_library for a parent library directory"),
         ("--kind must be", "kind must be"),
         ("omit --kind or pass --kind skill_dir or --kind skill_library",
          "omit `kind` or pass kind=skill_dir or kind=skill_library"),

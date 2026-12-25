@@ -6,6 +6,186 @@ All notable changes to AgentDescent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-25
+
+### Added
+
+- `FlooProvider` remote/microVM sandbox provider (`agentdescent/sandbox_floo.py`)
+  behind the `floo` optional extra, implementing the `SandboxProvider` protocol
+  with closed defaults mirroring the container provider (#1398).
+
+### Fixed
+
+- `tournament` and `campaign` no longer drop the spec's algorithm params when a
+  named arm (or `--algorithm`) repeats the algorithm the spec already runs, so
+  the `evoskill` arm on the demo skill_library evoskill spec measures the same
+  recipe as `default` instead of scoring 0.500 against 1.000 (#1401).
+
+- `tournament` and `campaign` now warn on stderr, like `plan` / `evolve`, when an
+  arm runs a demo offline reflector with an algorithm that does not read its
+  reply protocol (for example an `archive_selection` arm on the
+  `demo --algorithm evoskill` spec, which scores 0.000), in the human, `--json`
+  and `--dry-run` forms (#1403).
+
+- `apply <run_id> --install-to <host-or-path>` (and MCP `apply(install_to=...)`)
+  on a `skill_library` run no longer copies the run's own top-level `spec.json`
+  into the host skills root. `demo --kind skill_library --dir D` keeps its spec
+  at `D/spec.json` inside the library target, so the host root received
+  `spec.json` next to the evolved skills. Plain `apply <run_id>` back to the
+  target and `--to <dir>` are unchanged (#1405).
+
+- `apply <run_id> --install-to <host-or-path>` (and MCP `apply(install_to=...)`)
+  on a `kind: skill_dir` run now installs the skill as
+  `<skills root>/<skill>/SKILL.md`, named after the target directory, instead of
+  writing `SKILL.md` flat into the host skills root where no host finds it and a
+  second skill_dir install would overwrite it. `--to <dir>` is unchanged (#1406).
+
+- `apply --from <dir> --install-to <host-or-skills-root>` (and MCP
+  `apply(from=..., install_to=...)`), the way a `campaign` result is installed,
+  now follows the host-install rules of `apply <run_id> --install-to`: a
+  `skill_dir` artifact lands in `<skills root>/<skill>/` instead of flat in the
+  skills root, and a `skill_library` artifact leaves out the library's own
+  top-level `spec.json` and its `cases.jsonl`. `--from <dir> --to <dir>` is
+  unchanged (#1409).
+
+- `apply <run_id> --install-to <host-or-skills-root>` on a run that evolved a
+  single text artifact, and `apply --from <file> --install-to ...` on a text
+  file (also MCP `apply(install_to=...)`), are now refused before anything is
+  written. When the host skills root did not exist yet, the text used to be
+  written as a regular file at the skills root path (`~/.codex/skills`), and
+  every later skill install into that host failed. `--to FILE` is unchanged
+  (#1411).
+
+- A spec for a directory target (`kind: plugin`, `skill_dir`, `skill_library`,
+  `agent_dir`) now loads files up to its `agg_config.trust_region_chars`
+  (32,000 by default) instead of the library's `TreeSpec` default of 28,000
+  bytes, so the AgentDescent plugin and skill that `install` writes
+  (`SKILL.md`, 28,334 bytes) and the dsh plugin (`lib/index.js`, 30,288 bytes)
+  can be planned again. When a file is over the cap, `plan` and MCP
+  `algorithm_spec` name `agg_config.trust_region_chars`, which the spec can
+  raise, instead of only the Python `TreeSpec` API (#1413).
+
+- `init <dir> --kind plugin`, `algorithms run ... --kind plugin` and MCP
+  `algorithm_spec(..., kind="plugin")` now read the plugin host from the
+  directory layout: a Codex bundle (`skills/` + `config.toml`) gets
+  `"host": "codex"` and an OpenCode bundle (`skill/` + `opencode.jsonc`) gets
+  `"host": "opencode"`, instead of `"host": "dsh"`, which made `plan` ask to
+  install `dsh`. Claude Code and dsh plugins keep `claude_code` / `dsh`. When no
+  host marker is found, or markers of more than one host are, a warning names
+  the `host` field (#1414).
+
+- `init`, `algorithms run`, MCP `algorithm_spec` and `plan` now say when a
+  `skill_dir` target has no root `SKILL.md` but holds skills below it -- a host
+  skills root with one skill, a host root such as `~/.codex`, or the Grok Bot
+  scaffold. The starter-spec writers warn, and `plan`'s note names the skill
+  directory to point `target` at (or the `skills/` directory with
+  `kind: skill_library` when there are several) instead of the
+  `missing-skill-md` "fix the frontmatter" note. The guessed kind is unchanged,
+  and a plain directory without `SKILL.md` keeps the old note (#1417).
+
+- `apply <run_id> --install-to grok-bot` on a run that evolved a single text
+  artifact, and `apply --from <file> --install-to grok-bot` on a text file (also
+  MCP `apply(install_to="grok-bot")`), are now refused like the other hosts: the
+  message says the artifact is a single text artifact and points to `--to FILE`
+  (MCP `to=FILE`). Before, the grok-bot hint listed
+  `/tmp/agentdescent-apply-<run_id>/<internal state key>` and suggested
+  `--to /tmp/agentdescent-apply-<run_id>`, which writes that path as a file, so
+  the listed file never existed. The grok-bot hints for `skill_dir` and
+  `skill_library` runs are unchanged (#1419).
+
+- `diagnose` (CLI and MCP) now reports a finished run that stopped on its
+  `max_calls` / `max_usd` cap before reaching the target as `budget-stop`, naming
+  the cap from `stop_detail`. The next step is
+  `agentdescent resume <run_id> --max-calls <N>` with a higher total cap (MCP:
+  `resume` with `max_calls=<N>`); for a `max_usd` cap it points at raising
+  `evolve.max_usd` and starting a new run. Before, such a run was reported as
+  `agent-failures` ("fix the skill/prompt or add cases"), or as
+  `partial-improvement` ("raise rounds") when a candidate had committed, so a
+  capped smoke run of an algorithm looked like a problem with the skill or the
+  agent (#1421).
+
+- Bare `plan` on a starter spec whose `model` / `default_base_url` are still
+  placeholders now says `next: re-run init / algorithms run with --model /
+  --base-url ...`, naming both starter writers as the error text does. It used
+  to name only `algorithms run`, a verb with a required algorithm `name` that a
+  user who wrote the spec with `init` (the Path A recipe) never ran. When the
+  cases file also has fewer than 4 rows, the `next` now names the cases-file
+  repair first, as `algorithms run` already does. `algorithms run`'s own `next`
+  is unchanged (#1423).
+
+- `apply --install-to grok-bot` (CLI and MCP `apply`, stored runs and
+  `--from`) now lists every file of the skill(s) in its "save ... as a user
+  skill" hint, including `references/rules.md` and evoskill-induced
+  `references/<slug>.md`. It used to list only `SKILL.md` files, so a default
+  `skill_dir` run, whose learned change is in `references/rules.md`, was saved
+  to Grok Bot without what it learned. A `skill_library`'s top-level
+  `spec.json` / `cases.jsonl` stay unlisted (#1425).
+
+- `show` (CLI, `show --json` and MCP `show`) now reads the original tree of a
+  spec run with the same `TreeSpec` the run loaded it with, whose per-file cap
+  follows `agg_config.trust_region_chars` (#1413). A run on the shipped
+  AgentDescent skill (`skill_dir`) or an installed Codex / OpenCode bundle
+  (`plugin`), whose `SKILL.md` is 28,334 bytes, no longer shows every unchanged
+  file as newly added (`--- /dev/null`). When the original still cannot be read,
+  human `show` output prints the `diff_note` before the diff, and a note caused
+  by the per-file cap names `agg_config.trust_region_chars` instead of only the
+  Python `TreeSpec` API (#1427).
+
+- `apply <run_id> --install-to <host-or-skills-root>` (also MCP
+  `apply(install_to=...)`, and `--install-to grok-bot`) on a `kind: plugin` run
+  is now refused before anything is written. The run's tree is a whole host
+  bundle, and it used to be written as it is into the skills root with exit 0
+  (`~/.codex/skills/config.toml`, `prompts/`, `skills/agentdescent/`), while
+  the Grok Bot hint listed those bundle files as files to save as a user
+  skill. The error points at plain `apply <run_id>` (back to the plugin
+  target) or `--to <plugin dir>`. `skill_dir` / `skill_library` installs and
+  `--to` are unchanged (#1429).
+
+- `kind: plugin` with `host: opencode` rollout setup now also copies the
+  bundle's singular `skill/` (the layout `agentdescent install opencode`
+  writes, `skill/agentdescent/SKILL.md`) into the workspace's
+  `.opencode/skills/`, next to the existing `skills/` copy. Before, a rollout of
+  the installed OpenCode bundle had no `.opencode/` directory, so OpenCode ran
+  without the `agentdescent` skill and an edit to it could not change the
+  reward. A bundle with `skills/` is set up as before (#1431).
+
+- `plan`, `evolve` and MCP `plan` / `start` now refuse a `kind: plugin`,
+  `host: dsh` target that has no `package.json` (for example the harness home
+  `agentdescent install dsh` writes) with exit 2, before any run is created.
+  The message names `package.json`, the native package
+  `integrations/dsh-agentdescent`, and `kind: skill_dir` on
+  `<target>/skills/agentdescent`. Before, every rollout failed in setup with
+  `ERR_PNPM_NO_PKG_MANIFEST` and the run ended `0.000`. `init --kind plugin`,
+  `algorithms run --kind plugin` and MCP `algorithm_spec` warn with the same
+  pointer when they write the spec. A dsh plugin target with `package.json`,
+  and Codex, OpenCode and Claude Code plugin targets, are unchanged (#1432).
+
+- Concurrent first reads of the algorithm registry no longer see an empty or
+  half-filled registry. The lazy builtin load set its "loaded" flag before the
+  shipped cards were registered, so a thread that arrived during that import
+  (MCP servers run tool calls in parallel) got `list_algorithms` → `[]` or
+  `unknown algorithm '<name>'; available: []`. Other threads now wait for the
+  load to finish; the third-party entry-point load is guarded the same way
+  (#1435).
+
+- `init`, `algorithms run` and MCP `algorithm_spec` now write `"host": "codex"`
+  for a `.claude-plugin/` package inside Codex's plugin directory
+  (`$CODEX_HOME/plugins/` or `~/.codex/plugins/`), where `codex plugin add`
+  installs the shared Claude Code package. Before, that copy got
+  `"host": "claude_code"` and `plan` refused it and asked a Codex-only machine to
+  install `claude`. When a `claude_code` plugin host is missing `claude` and
+  `codex` is on PATH, the `init` warning and the `plan` refusal now also say that
+  Codex reads the same plugin format and suggest setting `"host": "codex"`
+  (#1437).
+
+- `init`, `algorithms run`, MCP `algorithm_spec` and `plan` now say that
+  `--kind plugin` (MCP `algorithm_spec`: `kind="plugin"`) evolves a Codex or
+  OpenCode plugin bundle, when a `skill_dir` kind was guessed for a directory
+  laid out as one (`skills/` + `config.toml` or `.codex/`, `skill/` +
+  `opencode.json(c)` or `.opencode/`). Before, such a bundle was guessed
+  `skill_dir` and the note only pointed at the skill inside it, while a Claude
+  Code or dsh plugin was guessed `plugin`. The guessed kind is unchanged (#1439).
+
 ## [0.12.1] — 2026-12-11
 
 ### Fixed
@@ -8950,7 +9130,8 @@ First public release on PyPI as **`agentdescent`**.
   discrete-space `Aggregator`, staleness policies, DP/TP/PP parallelism, layered
   governance, and the provider-agnostic `agentdescent.agents` completion layer.
 
-[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.10.0...v0.11.0

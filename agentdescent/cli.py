@@ -401,6 +401,45 @@ def require_existing_target(path: str, kind: Optional[str]) -> Optional[str]:
     return missing_target_message(path)
 
 
+#: Kinds whose artifact is a directory tree (not a single file or slot).
+_DIRECTORY_KINDS = ("skill_dir", "skill_library", "agent_dir", "agent_code", "plugin")
+
+
+def _directory_target_file_message(path: str, kind: str) -> Optional[str]:
+    """Why a directory kind cannot take ``path`` when it is a file (#1443).
+
+    Mirrors ``text_target_dir_message`` (#755): ``plan`` refuses a file target
+    for these kinds, so writing the starter first leaves a broken spec on disk.
+    """
+    if kind not in _DIRECTORY_KINDS:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.exists(expanded) or os.path.isdir(expanded):
+        return None
+    parent = os.path.dirname(os.path.abspath(expanded))
+    return (f"target {path!r} is a file, not a directory; kind={kind} evolves a "
+            f"directory tree. Point the target at its parent directory '{parent}', "
+            "or use --kind text to evolve the file as a single prompt")
+
+
+def _skill_library_root_skill_message(path: str, kind: str) -> Optional[str]:
+    """Why ``kind=skill_library`` refuses a single-skill directory (#1444).
+
+    A root ``SKILL.md`` means the directory is one skill; seeding starter
+    libraries there mutates the user's real skill with placeholder folders.
+    """
+    if kind != "skill_library":
+        return None
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or not os.path.isfile(os.path.join(root, "SKILL.md")):
+        return None
+    parent = os.path.dirname(os.path.abspath(root))
+    return (f"target {path!r} already has a root SKILL.md, so it is a single skill "
+            "directory, not a skill_library. Use --kind skill_dir to evolve this "
+            "single skill, or point --kind skill_library at a parent library "
+            f"directory containing <skill-name>/SKILL.md folders (for example '{parent}')")
+
+
 def guess_kind(path: str) -> str:
     """The spec kind ``init`` / ``algorithms run`` assume for ``path`` without ``--kind``.
 
@@ -1493,6 +1532,9 @@ def _refuse_linked_dest(root: str, path: str) -> None:
 
 def _skill_library_seed_plan(path: str) -> List[Tuple[str, str, str]]:
     """``(skill_dir, dest, body)`` for the starters still needed; writes nothing (#1003)."""
+    why = _skill_library_root_skill_message(path, "skill_library")
+    if why:
+        raise ValueError(why)
     root = os.path.expanduser(path)
     if not os.path.isdir(root):
         return []
@@ -1788,8 +1830,16 @@ def write_starter_spec(
     missing = require_existing_target(path, kind)
     if missing:
         raise ValueError(missing)
+    target_kind = kind if kind is not None else guess_kind(path)
+    # Refuse a file target for a directory kind before starter_spec runs host
+    # detection or anything is written (#1443), and never seed a skill_library
+    # into a single-skill directory that already has a root SKILL.md (#1444).
+    for why in (_directory_target_file_message(path, target_kind),
+                _skill_library_root_skill_message(path, target_kind)):
+        if why:
+            raise ValueError(why)
     params = dict(params) if params is not None else parse_cli_params(param)
-    spec = starter_spec(path, kind=kind, data=data, agent=agent,
+    spec = starter_spec(path, kind=target_kind, data=data, agent=agent,
                         agent_explicit=agent_explicit, model=model,
                         base_url=base_url, key_env=key_env,
                         algorithm=algorithm, algorithm_params=params)

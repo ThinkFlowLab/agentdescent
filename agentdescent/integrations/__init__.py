@@ -619,8 +619,93 @@ def _add_env_vars_in_place(path: str, w: "_Writer") -> bool:
     return True
 
 
+_TOP_LEVEL_MCP_SERVERS_RE = re.compile(
+    r"""^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*=""")
+
+
+def _parse_toml(text: str) -> Tuple[Optional[Dict[str, object]], Optional[str]]:
+    """Parse TOML text into ``(data, None)`` or ``(None, error)``.
+
+    Uses stdlib ``tomllib`` on Python 3.11+ (or ``tomli`` if installed on
+    3.9-3.10). Returns ``(None, None)`` when neither parser is available so
+    callers can fall back to targeted structural checks (#1450).
+    """
+    toml_mod = None
+    try:
+        import tomllib as toml_mod  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import tomli as toml_mod  # type: ignore[import-not-found]
+        except ImportError:
+            return None, None
+    try:
+        data = toml_mod.loads(text)
+    except Exception as exc:  # noqa: BLE001 - TOMLDecodeError
+        return None, str(exc)
+    return (data if isinstance(data, dict) else {}), None
+
+
+def _codex_toml_conflict_error(text: str, *, adding_block: bool = False) -> Optional[str]:
+    """Structural fallback for Python 3.9-3.10 without ``tomli`` (#1450).
+
+    Detects a top-level ``mcp_servers = ...`` assignment (such as an inline
+    table ``mcp_servers = { ... }``) that cannot be extended with a
+    ``[mcp_servers.agentdescent]`` section.
+    """
+    has_top_level_assign = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            break
+        if _TOP_LEVEL_MCP_SERVERS_RE.match(line):
+            has_top_level_assign = True
+            break
+    if not has_top_level_assign:
+        return None
+    if adding_block or re.search(r"^\s*\[mcp_servers\.agentdescent\]", text, re.M):
+        return "cannot extend inline/non-table mcp_servers with [mcp_servers.agentdescent]"
+    return None
+
+
 def install_codex(home: str, w: _Writer) -> None:
     codex_home = _codex_root(home, w.honour_env)
+    cfg_path = os.path.join(codex_home, "config.toml")
+    current_cfg = _read(cfg_path)
+    already_configured = False
+    if current_cfg is not None:
+        data, err = _parse_toml(current_cfg)
+        if err is not None:
+            w.note(f"FAILED: {cfg_path} is not valid TOML ({err}); "
+                   "fix it before running `agentdescent install codex`")
+            return
+        if data is not None:
+            servers = data.get("mcp_servers")
+            if isinstance(servers, dict) and "agentdescent" in servers:
+                already_configured = True
+            else:
+                sep = "" if (not current_cfg or current_cfg.endswith("\n")) else "\n"
+                candidate = current_cfg + sep + codex_config_block(w.launcher)
+                _, cand_err = _parse_toml(candidate)
+                if cand_err is not None:
+                    w.note(
+                        f"FAILED: appending [mcp_servers.agentdescent] to {cfg_path} "
+                        f"would produce invalid TOML ({cand_err}); convert any inline "
+                        "`mcp_servers = { ... }` table to `[mcp_servers.<name>]` "
+                        "sections and re-run `agentdescent install codex`")
+                    return
+        else:
+            fallback_err = _codex_toml_conflict_error(
+                current_cfg,
+                adding_block="[mcp_servers.agentdescent]" not in current_cfg)
+            if fallback_err is not None:
+                w.note(
+                    f"FAILED: appending [mcp_servers.agentdescent] to {cfg_path} "
+                    f"would produce invalid TOML ({fallback_err}); convert any inline "
+                    "`mcp_servers = { ... }` table to `[mcp_servers.<name>]` "
+                    "sections and re-run `agentdescent install codex`")
+                return
     w.write(os.path.join(codex_home, "skills", "agentdescent", "SKILL.md"), skill_text())
     # Same body as Claude's ``/agentdescent:evolve``; Codex loads it as
     # ``/prompts:evolve`` from ``~/.codex/prompts/`` (custom prompts are the
@@ -628,8 +713,9 @@ def install_codex(home: str, w: _Writer) -> None:
     # is the other route — see the note below).
     w.write(os.path.join(codex_home, *CODEX_EVOLVE_REL), EVOLVE_COMMAND)
     w.write(os.path.join(codex_home, *CODEX_ALGORITHMS_REL), ALGORITHMS_COMMAND)
-    cfg_path = os.path.join(codex_home, "config.toml")
-    if not _add_env_vars_in_place(cfg_path, w):
+    if already_configured and "[mcp_servers.agentdescent]" not in (current_cfg or ""):
+        w.lines.append(f"kept {cfg_path} (mcp_servers entry already present)")
+    elif not _add_env_vars_in_place(cfg_path, w):
         w.append_unless(cfg_path, "[mcp_servers.agentdescent]",
                         codex_config_block(w.launcher), what="mcp_servers entry",
                         previous=_stock_codex_block)
@@ -1426,6 +1512,35 @@ def _codex_mcp_command(cfg: str) -> Optional[str]:
     return _quoted_scalar(line.group(1)) if line else None
 
 
+def _codex_mcp_inspect(path: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Inspect Codex's ``config.toml`` for ``mcp_servers.agentdescent``.
+
+    Returns ``(state, dead_launcher, error)``. Invalid TOML yields
+    ``("broken", None, reason)`` so ``doctor`` flags a corrupt config instead
+    of reporting ``mcp ok`` (#1450).
+    """
+    cfg = _read(path)
+    if cfg is None:
+        return "missing", None, None
+    data, err = _parse_toml(cfg)
+    if err is not None:
+        return "broken", None, f"invalid TOML in {path}: {err}"
+    if data is not None:
+        servers = data.get("mcp_servers")
+        entry = servers.get("agentdescent") if isinstance(servers, dict) else None
+        if not isinstance(entry, dict):
+            return "missing", None, None
+        cmd = entry.get("command")
+        mcp, dead = _mcp_from_command(True, cmd if isinstance(cmd, str) else None)
+        return mcp, dead, None
+    fallback_err = _codex_toml_conflict_error(cfg)
+    if fallback_err is not None:
+        return "broken", None, f"invalid TOML in {path}: {fallback_err}"
+    present = bool(re.search(r"^\s*\[mcp_servers\.agentdescent\]", cfg, re.M))
+    mcp, dead = _mcp_from_command(present, _codex_mcp_command(cfg) if present else None)
+    return mcp, dead, None
+
+
 def _dsh_mcp_command(patch: str) -> Optional[str]:
     """The mcp-client ``command:`` inside our marked ``cordis.patch.yml`` block."""
     if DSH_BLOCK_START not in patch:
@@ -1531,6 +1646,7 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
         raise ValueError(f"unknown host {host!r}; choose from {sorted(HOSTS)}")
     home, honour_env = _resolve_home(home)   # explicit home is the whole world (#410)
     dead: Optional[str] = None
+    mcp_error: Optional[str] = None
     if host == "dsh":
         root = _dsh_root(home, honour_env)
         skill = os.path.join(root, "skills", "agentdescent", "SKILL.md")
@@ -1548,10 +1664,9 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
     elif host == "codex":
         root = _codex_root(home, honour_env)
         skill = os.path.join(root, "skills", "agentdescent", "SKILL.md")
-        cfg = _read(os.path.join(root, "config.toml")) or ""
-        # A live table header, not a substring: a commented-out one is not wired.
-        present = bool(re.search(r"^\s*\[mcp_servers\.agentdescent\]", cfg, re.M))
-        mcp, dead = _mcp_from_command(present, _codex_mcp_command(cfg) if present else None)
+        cfg_path = os.path.join(root, "config.toml")
+        mcp, dead, mcp_error = _codex_mcp_inspect(cfg_path)
+        cfg = (_read(cfg_path) or "") if mcp == "ok" else ""
         # Our own block from before #404 has no `env_vars`: Codex starts that
         # server without the provider keys. Re-running `install` repairs it.
         legacy_block = mcp == "ok" and _is_legacy_codex_block(cfg)
@@ -1582,6 +1697,8 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
     info = {"state": state, "skill": skill_state, "mcp": mcp, "path": skill}
     if dead:
         info["mcp_launcher"] = dead
+    if mcp_error:
+        info["mcp_error"] = mcp_error
     if host == "grok-bot":
         # The skill Grok Bot actually loads is the saved user skill, not the
         # scaffold (#675): a stale one is stale whatever the scaffold says, and

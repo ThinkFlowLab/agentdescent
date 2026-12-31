@@ -783,9 +783,13 @@ def doctor_report(*, home: Optional[str] = None) -> Dict[str, Any]:
                 f"then in a Grok Bot chat ask it to rewrite its `agentdescent` skill "
                 f"from {info['path']}")
         elif info.get("mcp") == "broken":
-            problems.append(
-                f"{name}: the MCP launcher points at a deleted interpreter; "
-                f"run `agentdescent install {name}`")
+            if info.get("mcp_error"):
+                problems.append(
+                    f"{name}: {info['mcp_error']}; fix it and re-run `agentdescent doctor`")
+            else:
+                problems.append(
+                    f"{name}: the MCP launcher points at a deleted interpreter; "
+                    f"run `agentdescent install {name}`")
         elif info["state"] in ("stale", "partial"):
             msg = (
                 f"{name}: the installed integration is {info['state']} "
@@ -5265,6 +5269,8 @@ def cmd_resume(a: argparse.Namespace) -> int:
 
 def _mcp_bit(info: Dict[str, Any]) -> str:
     """The ``mcp …`` fragment on a doctor host line, including a dead path."""
+    if info.get("mcp") == "broken" and info.get("mcp_error"):
+        return f"mcp broken: {info['mcp_error']}"
     if info.get("mcp") == "broken" and info.get("mcp_launcher"):
         return f"mcp broken: {info['mcp_launcher']} not found"
     return f"mcp {info['mcp']}"

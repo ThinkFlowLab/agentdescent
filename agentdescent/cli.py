@@ -1663,10 +1663,11 @@ def _plan_failed_next(out: str, spec: Dict[str, Any], error: str = "") -> Option
 
 
 def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
-    """The cases-file repair when plan refused the data, not the spec (#1382).
+    """The cases-file repair when plan refused the data, not the spec (#1382, #1447).
 
-    A missing ``data.path`` or fewer than four tasks is fixed in the cases
-    file; nothing in the written spec is wrong. ``None`` for any other refusal.
+    A missing ``data.path``, fewer than four tasks, or a malformed or
+    unreadable cases file is fixed in the cases file; nothing in the written
+    spec is wrong. ``None`` for any other refusal.
     """
     err = error or ""
     data = spec.get("data") if isinstance(spec, dict) else None
@@ -1677,6 +1678,34 @@ def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
                 f"keys, at least {_MIN_TASKS_FOR_SPLIT} lines)")
     if _MIN_TASKS_MSG in err:
         return f"add cases to {where} until it has at least {_MIN_TASKS_FOR_SPLIT}"
+    if not (isinstance(data, dict) and isinstance(path, str) and path):
+        return None
+
+    # Anchor to the errors _read_rows_file and build_tasks emit, so column
+    # names or paths quoted by a spec-level refusal do not change its repair.
+    prefix = f"data.path {os.path.expanduser(path)!r}: "
+    if err.startswith(prefix):
+        detail = err[len(prefix):]
+        if detail.startswith("invalid JSON at line "):
+            location = re.match(r"invalid JSON at line ([0-9]+), column ([0-9]+)", detail)
+            at = (f" at line {location.group(1)}, column {location.group(2)}"
+                  if location else "")
+            return f"fix {where} (correct the invalid JSON{at})"
+        if detail.startswith("cannot read UTF-8 file"):
+            return f"fix {where} (make sure it is a readable UTF-8 file, not a directory)"
+        if detail.startswith("expected a JSON list of rows"):
+            return f"fix {where} (write a JSON list of rows with prompt/gold keys)"
+        if detail.startswith("use .json, .jsonl, .csv or .tsv"):
+            return (f"fix {where} (save the cases as .json, .jsonl, .csv or .tsv "
+                    f'and set "data.path" in the written spec to that file)')
+    if err == "tasks_from() got no rows":
+        return (f"fix {where} (add cases until it has at least "
+                f"{_MIN_TASKS_FOR_SPLIT}; one JSON object per line with prompt/gold keys)")
+    if (err.startswith("data: ")
+            and "Pass prompt= to name the question column." in err
+            and re.search(r"\brow [0-9]+ has no .*? column; it has ", err, re.DOTALL)):
+        prompt = str(data.get("prompt", "prompt"))
+        return f"fix {where} (each case must be an object with a {prompt!r} key)"
     return None
 
 

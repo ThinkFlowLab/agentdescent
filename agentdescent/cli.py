@@ -1782,6 +1782,18 @@ def _absolutize_starter_paths(spec: Dict[str, Any], *, data_given: bool) -> None
             score["cmd"] = shlex.join(argv) if is_str else argv
 
 
+def _default_starter_spec_name(path: str) -> str:
+    """Name a default starter spec after its target (#1451).
+
+    Normalize lexically, as ``_absolutize_starter_paths`` does for the
+    recorded target: the name follows the directory or file the user referred
+    to, a symlink keeps the name the user gave, and the target need not exist.
+    """
+    if not path:
+        return "spec"
+    return os.path.basename(os.path.abspath(os.path.expanduser(path))) or "spec"
+
+
 def write_starter_spec(
     path: str,
     *,
@@ -1869,7 +1881,7 @@ def write_starter_spec(
     if out is None:
         out = os.path.join(
             ".agentdescent",
-            f"{os.path.basename(path.rstrip('/')) or 'spec'}.evolve.json")
+            f"{_default_starter_spec_name(path)}.evolve.json")
     # Every destination is link-checked before any backup or seed write (#1008):
     # a link at the `--out` leaf, at the providers file, or at a starter
     # directory was dereferenced, so the spec landed outside the tree and the

@@ -419,3 +419,56 @@ def test_mcp_start_accepts_valid_costs(tmp_path, monkeypatch, kwargs):
         assert e.args[0]["usd_per_call"] == kwargs.get("usd_per_call")
     else:
         pytest.fail(f"valid cost options did not reach launch: {out}")
+
+
+# Rounds and workers validation for MCP plan and start (#1456).
+def _count_mcp_spec(counts):
+    return {
+        "kind": "text", "target": "Be helpful.",
+        "data": {"inline": [{"prompt": f"q{i}", "gold": "a"} for i in range(8)]},
+        "agent": "echo",
+        "evolve": {"seed": 0, **counts},
+    }
+
+
+@pytest.mark.parametrize("command", ["plan", "start"])
+@pytest.mark.parametrize("field", ["rounds", "n_workers"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, False, "2"])
+def test_mcp_rejects_invalid_rounds_and_workers(tmp_path, monkeypatch, command, field, value):
+    from agentdescent import runstore
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid counts must not create or launch a run")
+
+    monkeypatch.setattr(runstore, "create", forbidden)
+    monkeypatch.setattr(runstore, "launch", forbidden)
+    store = tmp_path / "runs"
+    out = getattr(Tools(str(store)), command)(_count_mcp_spec({field: value}))
+    assert out["ok"] is False, out
+    assert f"evolve.{field}: must be an integer >= 1, got {value!r}" in out["error"]
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("counts", [
+    {}, {"rounds": 1, "n_workers": 1}, {"rounds": 2, "n_workers": 3},
+    {"rounds": None, "n_workers": None},
+])
+def test_mcp_accepts_valid_rounds_and_workers(tmp_path, monkeypatch, counts):
+    from agentdescent import runstore
+
+    class ReachedCreate(Exception):
+        pass
+
+    def reached(*args, **kwargs):
+        raise ReachedCreate()
+
+    store = tmp_path / "runs"
+    tools = Tools(str(store))
+    spec = _count_mcp_spec(counts)
+    planned = tools.plan(spec)
+    assert planned["ok"] is True, planned
+    assert planned["estimate"]["agent_calls_upper_bound"] > 0
+    monkeypatch.setattr(runstore, "create", reached)
+    with pytest.raises(ReachedCreate):
+        tools.start(spec)
+    assert not store.exists()

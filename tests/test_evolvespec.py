@@ -674,3 +674,114 @@ def test_evolve_agg_config_null_keeps_compose_built_config(tmp_path):
                                "agg_config": None}))
     assert isinstance(ps.kwargs["agg_config"], AggregatorConfig)
     assert ps.kwargs["agg_config"].batch_trigger == 5
+
+
+# ---------------------------------------------------------------------------
+# evolve.rounds / evolve.n_workers must be positive integers (#1456)
+# ---------------------------------------------------------------------------
+
+_COUNT_INVALID = [0, -1, 1.5, 2.0, True, False, "2", "", [], {},
+                  float("nan"), float("inf")]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("field", ["rounds", "n_workers"])
+@pytest.mark.parametrize("value", _COUNT_INVALID)
+def test_compose_rejects_invalid_rounds_and_workers(field, value, asynchronous):
+    from agentdescent.evolvespec import check_evolve_knobs
+
+    knobs = {field: value, "asynchronous": asynchronous}
+    match = rf"evolve\.{field}: must be an integer >= 1"
+    with pytest.raises(SpecError, match=match):
+        check_evolve_knobs(knobs)
+    with pytest.raises(SpecError, match=match):
+        compose(_text_spec(**knobs))
+
+
+@pytest.mark.parametrize("field", ["rounds", "n_workers"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, False, "2"])
+@pytest.mark.parametrize("source", ["caller", "algorithm"])
+def test_compose_rejects_invalid_effective_counts(monkeypatch, field, value, source):
+    from agentdescent import evolvespec
+    from agentdescent.algorithms import Overrides
+
+    match = rf"evolve\.{field}: must be an integer >= 1"
+    if source == "caller":
+        with pytest.raises(SpecError, match=match):
+            compose(_text_spec(), **{field: value})
+        from tests.test_policy_slot_spec import _spec as policy_spec
+        with pytest.raises(SpecError, match=match):
+            compose(policy_spec(), **{field: value})
+    else:
+        from dataclasses import replace
+
+        monkeypatch.setattr(evolvespec, "_build_algorithm",
+                            lambda *args, **kw: Overrides(knobs={field: value}))
+        spec = replace(_text_spec(), algorithm="gepa")
+        with pytest.raises(SpecError, match=match):
+            compose(spec)
+        # An explicit valid spec value overrides the algorithm's default.
+        valid = replace(_text_spec(**{field: 1}), algorithm="gepa")
+        assert compose(valid).kwargs[field] == 1
+        nulled = replace(_text_spec(**{field: None}), algorithm="gepa")
+        with pytest.raises(SpecError, match=match):
+            compose(nulled)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("counts", [
+    {}, {"rounds": 1, "n_workers": 1}, {"rounds": 3, "n_workers": 2},
+    {"rounds": None, "n_workers": None}, {"rounds": None}, {"n_workers": None},
+])
+def test_compose_accepts_positive_and_default_counts(counts, asynchronous):
+    mode = {"asynchronous": True} if asynchronous else {}
+    comp = compose(_text_spec(**mode, **counts))
+    defaults = compose(_text_spec(**mode))
+    for field in ("rounds", "n_workers"):
+        expected = counts.get(field)
+        if expected is None:
+            expected = defaults.kwargs[field]
+        assert comp.kwargs[field] == expected
+        assert type(comp.kwargs[field]) is int
+    if asynchronous:
+        assert comp.kwargs["max_rollouts"] == (
+            comp.kwargs["rounds"] * comp.kwargs["n_workers"])
+        assert comp.kwargs["max_seconds"] == 600.0
+        assert "max_concurrency" not in comp.kwargs
+        explicit = compose(_text_spec(**mode, max_rollouts=7, max_seconds=20.0,
+                                      **counts))
+        assert explicit.kwargs["max_rollouts"] == 7
+        assert explicit.kwargs["max_seconds"] == 20.0
+    else:
+        assert comp.kwargs["max_concurrency"] == comp.kwargs["n_workers"]
+        assert "max_rollouts" not in comp.kwargs
+
+
+@pytest.mark.parametrize("counts", [
+    {}, {"rounds": 1, "n_workers": 1}, {"rounds": None, "n_workers": None},
+])
+def test_policy_slot_accepts_positive_and_default_counts(counts):
+    from tests.test_policy_slot_spec import _spec as policy_spec
+
+    comp = compose(policy_spec(evolve=counts))
+    expected = {k: (counts.get(k) or v)
+                for k, v in (("rounds", 4), ("n_workers", 2))}
+    assert {k: comp.kwargs[k] for k in expected} == expected
+
+
+def test_null_caller_counts_use_preceding_defaults(monkeypatch):
+    from dataclasses import replace
+    from agentdescent import evolvespec
+    from agentdescent.algorithms import Overrides
+
+    default = compose(_text_spec())
+    caller = compose(_text_spec(), rounds=None, n_workers=None)
+    assert caller.kwargs["rounds"] == default.kwargs["rounds"] == 8
+    assert caller.kwargs["n_workers"] == default.kwargs["n_workers"]
+
+    monkeypatch.setattr(evolvespec, "_build_algorithm",
+                        lambda *args, **kw: Overrides(knobs={"rounds": 3,
+                                                             "n_workers": 2}))
+    spec = replace(_text_spec(rounds=None, n_workers=None), algorithm="gepa")
+    comp = compose(spec)
+    assert (comp.kwargs["rounds"], comp.kwargs["n_workers"]) == (3, 2)

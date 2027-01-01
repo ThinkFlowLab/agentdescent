@@ -6,6 +6,67 @@ All notable changes to AgentDescent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] — 2027-01-01
+
+### Fixed
+
+- The label controller no longer adds the retired `agent-pr` label, so a
+  scheduled run cannot undo the repository-wide strip the owner made: the add
+  block, its reason string and the agent-author/branch heuristics behind it are
+  gone, and `controller.json` drops the two keys only that rule read (#1161).
+
+- `python -m bench.candidate_methods --help` no longer loads every port's dataset
+  before it can print usage: the matrix reads each port's name, fidelity and
+  reserved proposal calls from module constants instead of building a policy at
+  import time, so the command works on a host whose dataset cache is read-only and
+  needs no download on a clean one (#1260).
+
+- `AGENTDESCENT_CACHE` and `XDG_CACHE_HOME` are now read back as absolute paths,
+  the same half `#403` gave the run store: `cache_path()` no longer returns (or
+  creates) a bare relative directory. `hf_rows_modelscope`'s docstring names both
+  knobs instead of one fixed `~/.cache/agentdescent/modelscope/`, and
+  `runstore.launch` resolves both knobs against the launcher's cwd before the
+  detached child starts in the run directory, so a relative value names one tree
+  for the run and for the process that started it (#1280).
+
+- `init`, `algorithms run`, and MCP `algorithm_spec` now refuse a regular-file
+  target for directory kinds (`skill_dir`, `skill_library`, `agent_dir`,
+  `agent_code`, `plugin`) with exit 2 / `ValueError` before writing a spec,
+  OpenCode providers config, or `skill_library` starters. The error names the
+  parent directory to point the target at and mentions `--kind text` for
+  single-file prompt evolution, and `--kind plugin` no longer emits bogus
+  `host: dsh` warnings for a file target (#1443).
+
+- `init`, `algorithms run`, and MCP `algorithm_spec` with `--kind skill_library`
+  now refuse a single-skill directory that already has a root `SKILL.md` with
+  exit 2 / `ValueError` before seeding `example-alpha` / `example-beta` or
+  writing the spec. The error suggests `--kind skill_dir` for the single skill or
+  a parent library directory containing `<skill-name>/SKILL.md` folders. Empty
+  and partial library directories without a root `SKILL.md` keep the existing
+  starter seeding behavior (#1444).
+
+- When `plan` refuses a malformed, empty or unreadable cases file,
+  `algorithms run` (human and `--json`) and MCP `algorithm_spec` now name the
+  cases file and what to fix in it in `next`, instead of telling the user to fix
+  the written spec (#1447).
+
+- `agentdescent install codex` now validates `config.toml` before mutating any
+  files, refusing cleanly (exit 1) when `config.toml` is invalid TOML or defines
+  `mcp_servers` as an inline table that cannot be extended with
+  `[mcp_servers.agentdescent]`, and `agentdescent doctor` now parses
+  `config.toml` and flags invalid TOML as broken (exit 1) instead of reporting
+  `mcp ok` (#1450).
+
+- `init .` and `init ..` now name the default starter spec after the resolved
+  directory (for example `.agentdescent/csv-total.evolve.json`) instead of writing
+  a hidden dotfile. The filesystem root still falls back to `spec.evolve.json`,
+  and an explicit `--out` is unchanged (#1451).
+
+- CLI `plan`, `evolve` and `resume`, and MCP `plan`, `start` and `resume`,
+  now reject negative or non-finite budgets and per-call prices before probing
+  or starting a run. `plan` also requires `--usd-per-call` when `--budget` is
+  given, with the same error as `evolve` (#1457).
+
 ## [0.13.0] — 2026-12-25
 
 ### Added
@@ -9130,7 +9191,8 @@ First public release on PyPI as **`agentdescent`**.
   discrete-space `Aggregator`, staleness policies, DP/TP/PP parallelism, layered
   governance, and the provider-agnostic `agentdescent.agents` completion layer.
 
-[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.11.0...v0.12.0

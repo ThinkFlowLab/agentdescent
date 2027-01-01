@@ -10,10 +10,10 @@ until step 4.
 
 ## 1. Install
 
-Install **0.13.0** from PyPI with its MCP extra:
+Install **0.13.1** from PyPI with its MCP extra:
 
 ```bash
-pip install "agentdescent[mcp]>=0.13.0"
+pip install "agentdescent[mcp]>=0.13.1"
 ```
 
 Or, from a source checkout:

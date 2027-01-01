@@ -148,6 +148,44 @@ def _stage_into(ws: str, rendered: str, task: Task, *, prefix: str,
         materialize(staged, ws)
 
 
+def _check_prompt_template(template: object) -> None:
+    """Reject a bad template before any rollout records an attempt (#1455)."""
+    from string import Formatter
+
+    def error(detail: str) -> ValueError:
+        return ValueError(
+            "prompt_template: " + detail + "; allowed fields are {prompt}, "
+            "{tree_dir} and {name}. Escape literal braces as {{ and }}")
+
+    if not isinstance(template, str):
+        raise error(f"must be a string or null, got {template!r}")
+    fields = {"prompt": "prompt", "tree_dir": "tree_dir", "name": "name"}
+    try:
+        parts = list(Formatter().parse(template))
+    except ValueError as e:
+        raise error(f"invalid syntax in {template!r}: {e}") from e
+    for _, field, fmt, conversion in parts:
+        if field is None:
+            continue
+        placeholder = "{" + field
+        if conversion is not None:
+            placeholder += "!" + conversion
+        if fmt:
+            placeholder += ":" + fmt
+        placeholder += "}"
+        try:
+            placeholder.format(**fields)
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
+            base = field.split(".", 1)[0].split("[", 1)[0]
+            if isinstance(e, KeyError):
+                key = e.args[0] if e.args else ""
+                detail = f"unknown placeholder {{{key}}}"
+            elif isinstance(e, IndexError) and (base == "" or base.isdigit()):
+                detail = f"positional placeholder {placeholder} is not supported"
+            else:
+                detail = f"invalid placeholder {placeholder}: {e}"
+            raise error(detail) from e
+
 def tree_runner(agent: Completion, *, layout: str = "claude_skill",
                 name: str = "artifact",
                 prompt_template: str = _DEFAULT_PROMPT,
@@ -176,6 +214,7 @@ def tree_runner(agent: Completion, *, layout: str = "claude_skill",
             f"put in front of it; {type(agent).__name__} is a plain Completion and "
             "would only ever see the prompt. Use claude_code(), codex(), dsh(), "
             "opencode(), cli_agent([...]) or openhands().")
+    _check_prompt_template(prompt_template)
     prefix = layout_prefix(layout, name)
     pool, spec = _pool_for(sandbox_pool, workspace_root)
 

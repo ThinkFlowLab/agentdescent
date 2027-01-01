@@ -160,3 +160,84 @@ def test_cli_accepts_valid_rounds_and_workers(tmp_path, monkeypatch, capsys, cou
     with pytest.raises(ReachedCreate):
         cli.main(["--store", str(store), "evolve", path])
     assert not store.exists()
+
+
+# prompt_template validation on every CLI planning and launch path (#1455).
+@pytest.mark.parametrize("kind", ["skill_dir", "skill_library", "agent_dir"])
+@pytest.mark.parametrize("index", range(4))
+def test_cli_rejects_invalid_prompt_template_before_probe_or_run(
+        tmp_path, monkeypatch, capsys, kind, index):
+    from agentdescent import probe, runstore
+    from tests.test_evolvespec import (
+        INVALID_PROMPT_TEMPLATES, assert_prompt_template_error, prompt_template_spec,
+    )
+
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("invalid prompt_template must not probe or create a run")
+
+    monkeypatch.setattr(probe, "probe_payload", forbidden)
+    monkeypatch.setattr(runstore, "create", forbidden)
+    monkeypatch.setattr(runstore, "launch", forbidden)
+    monkeypatch.setattr(runstore, "execute", forbidden)
+    home = tmp_path / "home"
+    monkeypatch.setenv("AGENTDESCENT_HOME", str(home))
+    store = tmp_path / "runs"
+    template, detail = INVALID_PROMPT_TEMPLATES[index]
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(prompt_template_spec(tmp_path, kind, template)))
+    for command in (["plan"], ["plan", "--probe"], ["evolve"], ["evolve", "--detach"]):
+        for as_json in (False, True):
+            args = ["--store", str(store), command[0], str(path), *command[1:]]
+            if as_json:
+                args.append("--json")
+            assert cli.main(args) == 2, args
+            out, err = capsys.readouterr()
+            if as_json:
+                payload = json.loads(out)
+                assert payload["ok"] is False
+                message = payload["error"]
+            else:
+                assert out == ""
+                message = err
+            assert_prompt_template_error(message, detail)
+    assert calls == []
+    assert not store.exists()
+    assert not (home / "runs").exists()
+
+
+@pytest.mark.parametrize("kind", ["skill_dir", "skill_library", "agent_dir"])
+@pytest.mark.parametrize("template", [
+    "{prompt}", "{tree_dir}", "{name}", "{{literal}}", None, "",
+])
+def test_cli_accepts_valid_prompt_templates(tmp_path, monkeypatch, capsys, kind, template):
+    from agentdescent import probe, runstore
+    from tests.test_evolvespec import prompt_template_spec
+
+    probed = []
+
+    def fake_probe(spec):
+        probed.append(spec.prompt_template)
+        return {"ok": True}
+
+    monkeypatch.setattr(probe, "probe_payload", fake_probe)
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(prompt_template_spec(tmp_path, kind, template)))
+    store = str(tmp_path / "runs")
+    for flags in ([], ["--probe"]):
+        assert cli.main(["--store", store, "plan", str(path), "--json", *flags]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert probed == [template]
+
+    class ReachedCreate(Exception):
+        pass
+
+    def reached(*args, **kwargs):
+        raise ReachedCreate()
+
+    monkeypatch.setattr(runstore, "create", reached)
+    for flags in ([], ["--detach"]):
+        with pytest.raises(ReachedCreate):
+            cli.main(["--store", store, "evolve", str(path), *flags])

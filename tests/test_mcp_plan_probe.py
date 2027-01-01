@@ -472,3 +472,59 @@ def test_mcp_accepts_valid_rounds_and_workers(tmp_path, monkeypatch, counts):
     with pytest.raises(ReachedCreate):
         tools.start(spec)
     assert not store.exists()
+
+
+# prompt_template validation for MCP plan and start (#1455).
+@pytest.mark.parametrize("kind", ["skill_dir", "skill_library", "agent_dir"])
+@pytest.mark.parametrize("index", range(4))
+def test_mcp_rejects_invalid_prompt_template(tmp_path, monkeypatch, kind, index):
+    from agentdescent import probe, runstore
+    from tests.test_evolvespec import (
+        INVALID_PROMPT_TEMPLATES, assert_prompt_template_error, prompt_template_spec,
+    )
+
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("invalid prompt_template must not probe or create a run")
+
+    monkeypatch.setattr(probe, "probe_payload", forbidden)
+    monkeypatch.setattr(runstore, "create", forbidden)
+    monkeypatch.setattr(runstore, "launch", forbidden)
+    store = tmp_path / "runs"
+    tools = Tools(str(store))
+    template, detail = INVALID_PROMPT_TEMPLATES[index]
+    spec = prompt_template_spec(tmp_path, kind, template)
+    results = [tools.plan(spec), tools.plan(spec, probe=True), tools.start(spec)]
+    for out in results:
+        assert out["ok"] is False, out
+        assert_prompt_template_error(out["error"], detail)
+        assert out["error"] == results[0]["error"]
+    assert calls == []
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("kind", ["skill_dir", "skill_library", "agent_dir"])
+@pytest.mark.parametrize("template", [
+    "{prompt}", "{tree_dir}", "{name}", "{{literal}}", None, "",
+])
+def test_mcp_accepts_valid_prompt_templates(tmp_path, monkeypatch, kind, template):
+    from agentdescent import runstore
+    from tests.test_evolvespec import prompt_template_spec
+
+    class ReachedCreate(Exception):
+        pass
+
+    def reached(*args, **kwargs):
+        raise ReachedCreate()
+
+    store = tmp_path / "runs"
+    tools = Tools(str(store))
+    spec = prompt_template_spec(tmp_path, kind, template)
+    planned = tools.plan(spec)
+    assert planned["ok"] is True, planned
+    monkeypatch.setattr(runstore, "create", reached)
+    with pytest.raises(ReachedCreate):
+        tools.start(spec)
+    assert not store.exists()

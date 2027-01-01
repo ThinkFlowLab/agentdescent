@@ -63,7 +63,7 @@ from .fusion import reflective_merge
 from .governance import HARNESS_BLAST_RADIUS, SKILL_BLAST_RADIUS
 from .policies import Policies
 from .rewards import SCORERS, command_scorer, scorer
-from .runners import code_runner, gated_reward, tree_runner
+from .runners import _check_prompt_template, code_runner, gated_reward, tree_runner
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
                         nested_skill_folders, nested_skill_note,
                         parse_skill_frontmatter, skill_names_in_library,
@@ -1348,6 +1348,13 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     if spec.version != 1:
         raise SpecError(f"unsupported spec version {spec.version}")
     check_evolve_knobs(spec.evolve)
+    if spec.kind in ("skill_dir", "skill_library", "agent_dir"):
+        # Null and empty string both select the runner's default template.
+        if spec.prompt_template is not None and spec.prompt_template != "":
+            try:
+                _check_prompt_template(spec.prompt_template)
+            except ValueError as e:
+                raise SpecError(str(e)) from None
     if spec.kind == "policy_slot" and spec.algorithm is not None:
         raise SpecError("algorithm: not available for kind='policy_slot'; that kind "
                         "evolves one policy slot, not a recipe")

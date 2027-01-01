@@ -1343,6 +1343,12 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     resolved = resolve_kind(spec.kind)
     if resolved != spec.kind:
         spec = replace(spec, kind=resolved)
+    if spec.kind == "plugin" and isinstance(spec.target, str):
+        from .cli import grok_bot_plugin_message
+
+        why = grok_bot_plugin_message(spec.target)
+        if why:
+            raise SpecError(why)
     if spec.agent is None:
         raise SpecError("agent is required (for kind='text' it is the model)")
     if spec.version != 1:

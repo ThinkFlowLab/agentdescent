@@ -3303,10 +3303,11 @@ def cmd_plan(a: argparse.Namespace) -> int:
         _apply_algorithm_flag(spec, a)
         # The composition is kept: `--baseline-sample` scores the seed on it,
         # and composing twice would load the data twice for one plan (#1113).
+        runstore.require_budget_pair(getattr(a, "budget", None), a.usd_per_call)
         comp = compose(spec)
         payload = _plan_payload(comp, spec, usd_per_call=a.usd_per_call,
                                 budget_usd=getattr(a, 'budget', None))
-    except (SpecError, ValueError) as e:
+    except (SpecError, ValueError, runstore.RunStoreError) as e:
         # JSON only on request; otherwise the same `error: ...` line on stderr
         # that an unreadable spec file already gets (#551).
         if a.json:

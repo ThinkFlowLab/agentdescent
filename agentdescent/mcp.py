@@ -1687,6 +1687,7 @@ class Tools:
         try:
             # Relative paths mean "where this server was launched"; the detached
             # run has a different cwd, so they are resolved here, once.
+            runstore.require_budget_pair(budget_usd, usd_per_call)
             es = EvolveSpec.from_dict(spec).absolutise()
             payload = plan_payload(es, usd_per_call=usd_per_call,
                                    budget_usd=budget_usd)
@@ -1911,8 +1912,8 @@ class Tools:
         try:
             # A resumed run gets the *current* bridge: the session that started
             # it is likely gone, and its address with it.
-            run_id = resolve_run_id(run_id, store=self.store) or run_id
             runstore.require_budget_pair(budget_usd, usd_per_call)
+            run_id = resolve_run_id(run_id, store=self.store) or run_id
             # Same gates as CLI resume: a solved run is not relaunched (#900),
             # a run that died on a spent quota is not relaunched into the same
             # 429 (#926, `force` opts out), and an absent plugin host must not

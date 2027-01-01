@@ -320,3 +320,102 @@ def test_a_generic_probe_refusal_names_mcp_doctor_and_plan_not_cli(tmp_path, end
     assert _failed_row_next(mcp_payload) == mcp_payload["next"]
     assert _failed_row_next(cli_payload) == cli_payload["next"]
     assert _Handler.hits == 2
+
+
+# Cost-cap validation for MCP plan, start and resume (#1457).
+_INVALID_MCP_COSTS = [
+    (field, value)
+    for field in ("budget_usd", "usd_per_call")
+    for value in (-1, float("nan"), float("inf"), float("-inf"))
+]
+
+
+@pytest.fixture
+def cost_mcp(tmp_path, monkeypatch):
+    from agentdescent import mcp, runstore
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid cost options must not probe or create a run")
+
+    monkeypatch.setattr(mcp, "_with_probe", forbidden)
+    monkeypatch.setattr(runstore, "create", forbidden)
+    store = tmp_path / "runs"
+    return Tools(str(store)), store
+
+
+@pytest.mark.parametrize("command", ["plan", "start", "resume"])
+@pytest.mark.parametrize("field,value", _INVALID_MCP_COSTS)
+def test_mcp_rejects_negative_or_nonfinite_costs(cost_mcp, command, field, value):
+    tools, store = cost_mcp
+    kwargs = {field: value}
+    if field == "budget_usd":
+        kwargs["usd_per_call"] = 0.1
+    if command == "resume":
+        out = tools.resume("missing-run", **kwargs)
+    elif command == "plan":
+        out = tools.plan(_spec(), probe=True, **kwargs)
+    else:
+        out = tools.start(_spec(), **kwargs)
+    if command != "resume":
+        assert out["ok"] is False, out
+    assert f"{field}: must be a non-negative number" in out["error"], out
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("price", [None, 0])
+def test_mcp_plan_budget_requires_price_like_start(cost_mcp, price):
+    tools, store = cost_mcp
+    kwargs = {"budget_usd": 1}
+    if price is not None:
+        kwargs["usd_per_call"] = price
+    planned = tools.plan(_spec(), probe=True, **kwargs)
+    started = tools.start(_spec(), **kwargs)
+    assert planned["ok"] is False
+    assert started["ok"] is False
+    assert planned["error"] == started["error"]
+    assert "budget_usd needs usd_per_call" in planned["error"]
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"usd_per_call": 0}, {"usd_per_call": 0.1},
+    {"budget_usd": 0, "usd_per_call": 0.1},
+    {"budget_usd": 0.01, "usd_per_call": 0.1},
+    {"budget_usd": 1000, "usd_per_call": 0.1},
+])
+def test_mcp_plan_accepts_valid_costs(tmp_path, kwargs):
+    out = Tools(str(tmp_path / "runs")).plan(_spec(), **kwargs)
+    assert out["ok"] is True, out
+    estimate = out["estimate"]
+    if "usd_per_call" in kwargs:
+        assert estimate["usd_upper_bound"] == pytest.approx(
+            round(estimate["agent_calls_upper_bound"] * kwargs["usd_per_call"], 4))
+    else:
+        assert estimate.get("usd_upper_bound") is None
+    warned = any("overshoot" in w for w in out["warnings"])
+    assert warned == ("budget_usd" in kwargs and kwargs["budget_usd"] != 1000)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"usd_per_call": 0},
+    {"budget_usd": 0, "usd_per_call": 0.1},
+    {"budget_usd": 1000, "usd_per_call": 0.1},
+])
+def test_mcp_start_accepts_valid_costs(tmp_path, monkeypatch, kwargs):
+    from agentdescent import runstore
+
+    class ReachedLaunch(Exception):
+        pass
+
+    def reached(*args, **kw):
+        raise ReachedLaunch(kw)
+
+    monkeypatch.setattr(runstore, "launch", reached)
+    tools = Tools(str(tmp_path / "runs"))
+    try:
+        out = tools.start(_spec(), **kwargs)
+    except ReachedLaunch as e:
+        assert e.args[0]["budget_usd"] == kwargs.get("budget_usd")
+        assert e.args[0]["usd_per_call"] == kwargs.get("usd_per_call")
+    else:
+        pytest.fail(f"valid cost options did not reach launch: {out}")

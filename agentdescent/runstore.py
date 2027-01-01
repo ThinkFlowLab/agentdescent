@@ -89,12 +89,24 @@ _BUDGET_NEEDS_PRICE = (
 
 def require_budget_pair(budget_usd: Optional[float],
                         usd_per_call: Optional[float]) -> None:
-    """Refuse a dollar budget that has no per-call price.
+    """Refuse invalid dollar values and a dollar budget without a per-call price.
 
     Must run **before** :func:`create` / :func:`launch`: otherwise a detach or
     MCP ``start`` reports success, then ``status`` only shows the generic
     "process ended without reporting" while the real reason sits in ``log.txt``.
     """
+    from .evolvespec import SpecError, _cap_value
+
+    for field_name, value in (("budget_usd", budget_usd),
+                              ("usd_per_call", usd_per_call)):
+        if value is not None:
+            try:
+                _cap_value(field_name, value, integer=False)
+            except SpecError as e:
+                raise RunStoreError(str(e)) from None
+            except OverflowError:
+                raise RunStoreError(
+                    f"{field_name}: must be a non-negative finite number") from None
     if budget_usd is not None and not usd_per_call:
         raise RunStoreError(_BUDGET_NEEDS_PRICE)
 
@@ -1082,6 +1094,9 @@ def resume(run_id: str, *, store: Optional[str] = None,
     caller's stored cap is left out of it; a cap this resume itself names is
     still the caller's total.
     """
+    # Refuse invalid dollar values before touching the previous run's status.
+    require_budget_pair(launch_kwargs.get("budget_usd"),
+                        launch_kwargs.get("usd_per_call"))
     rd = get(run_id, store=store)
     st = rd.status()
     if st.state == "running" and st.alive():

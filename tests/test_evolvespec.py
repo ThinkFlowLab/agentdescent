@@ -785,3 +785,123 @@ def test_null_caller_counts_use_preceding_defaults(monkeypatch):
     spec = replace(_text_spec(rounds=None, n_workers=None), algorithm="gepa")
     comp = compose(spec)
     assert (comp.kwargs["rounds"], comp.kwargs["n_workers"]) == (3, 2)
+
+
+# ---------------------------------------------------------------------------
+# prompt_template is checked before probing or creating a run (#1455)
+# ---------------------------------------------------------------------------
+
+TREE_KINDS = ("skill_dir", "skill_library", "agent_dir")
+INVALID_PROMPT_TEMPLATES = [
+    ("{missing}", "{missing}"),
+    ("{", "Single '{'"),
+    ("}", "Single '}'"),
+    ("{0}", "{0}"),
+]
+VALID_PROMPT_TEMPLATES = [
+    ("{prompt}", "go"),
+    ("{tree_dir}", "{tree_dir}"),
+    ("{name}", "demo-tree"),
+    ("{{literal}} {prompt}", "{literal} go"),
+    (None, None),
+    ("", None),
+]
+
+
+class _TemplateEcho:
+    def __call__(self, prompt: str) -> str:
+        return prompt
+
+    def in_workspace(self, path: str):
+        return self
+
+
+template_echo = _TemplateEcho()
+
+
+def prompt_template_spec(tmp_path, kind="skill_dir", template="{prompt}"):
+    target = tmp_path / "demo-tree"
+    target.mkdir(exist_ok=True)
+    (target / "rules.md").write_text("MODE: forward\n")
+    return {
+        "kind": kind, "target": str(target), "name": "demo-tree",
+        "data": {"inline": [{"prompt": f"q{i}", "gold": "a"} for i in range(8)]},
+        "agent": {"ref": "tests.test_evolvespec:template_echo", "call": False},
+        "reflect": {"ref": "tests.test_evolvespec:stub_reflect", "call": False},
+        "allow": ["tests."], "validate_skill": False,
+        "prompt_template": template,
+        "evolve": {"rounds": 1, "n_workers": 1, "seed": 0},
+    }
+
+
+def assert_prompt_template_error(message, detail):
+    assert "prompt_template" in message, message
+    assert detail in message, message
+    for allowed in ("{prompt}", "{tree_dir}", "{name}"):
+        assert allowed in message, message
+
+
+@pytest.mark.parametrize("kind", TREE_KINDS)
+@pytest.mark.parametrize("template,detail", INVALID_PROMPT_TEMPLATES + [
+    ("{}", "{}"),
+    ("{prompt", "{prompt"),
+    ("{prompt.missing}", "{prompt.missing}"),
+    ("{prompt!z}", "{prompt!z}"),
+    ("{prompt:d}", "{prompt:d}"),
+    ("{prompt[abc]}", "{prompt[abc]}"),
+    ("{prompt:{missing}}", "{missing}"),
+    (42, "42"),
+    (["{prompt}"], "['{prompt}']"),
+])
+def test_invalid_prompt_template_fails_before_resolving_agents(
+        tmp_path, monkeypatch, kind, template, detail):
+    from agentdescent import evolvespec, runners
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid prompt_template must fail before resolving anything")
+
+    monkeypatch.setattr(evolvespec, "_resolve", forbidden)
+    monkeypatch.setattr(runners, "_pool_for", forbidden)
+    spec = EvolveSpec.from_dict(prompt_template_spec(tmp_path, kind, template))
+    with pytest.raises(SpecError) as err:
+        compose(spec)
+    assert_prompt_template_error(str(err.value), detail)
+    with pytest.raises(ValueError) as direct:
+        runners.tree_runner(template_echo, prompt_template=template)
+    assert_prompt_template_error(str(direct.value), detail)
+
+
+@pytest.mark.parametrize("kind", TREE_KINDS)
+@pytest.mark.parametrize("template,expected", VALID_PROMPT_TEMPLATES)
+def test_valid_prompt_templates_render(tmp_path, kind, template, expected):
+    from agentdescent.filetree import canonical
+    from agentdescent.runners import _DEFAULT_PROMPT, layout_prefix
+
+    comp = compose(EvolveSpec.from_dict(prompt_template_spec(tmp_path, kind, template)))
+    tree_dir = layout_prefix(comp.layout, "demo-tree") or "."
+    out = comp.kwargs["run"](canonical(comp.tree), Task("t", "go"))
+    if expected is None:
+        want = _DEFAULT_PROMPT.format(prompt="go", tree_dir=tree_dir, name="demo-tree")
+    else:
+        want = tree_dir if expected == "{tree_dir}" else expected
+    assert out == want
+
+
+def test_direct_tree_runner_keeps_valid_and_empty_templates():
+    from agentdescent.filetree import canonical
+    from agentdescent.runners import tree_runner
+
+    for template in ("{prompt} {tree_dir} {name}", "{{literal}}", ""):
+        run = tree_runner(template_echo, layout="root", name="x",
+                          prompt_template=template)
+        assert run(canonical({"a.md": "x"}), Task("t", "go")) == template.format(
+            prompt="go", tree_dir=".", name="x")
+    with pytest.raises(ValueError, match="prompt_template"):
+        tree_runner(template_echo, prompt_template=None)
+
+
+def test_prompt_template_remains_unused_by_text_kind():
+    spec = EvolveSpec(kind="text", target="Be helpful.",
+                      data={"inline": [{"prompt": f"q{i}", "gold": "a"} for i in range(8)]},
+                      agent="echo", prompt_template="{missing}")
+    assert compose(spec).kwargs["run"] is not None

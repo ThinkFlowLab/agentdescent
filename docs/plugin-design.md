@@ -368,8 +368,13 @@ composed by a profile. Verified against the current developer preview:
 - id: hooks-agentdescent
   name: '@deepseek-ai/dsh-hooks-claude-code'
   config:
-    configPath: ~/.dsh/skills/agentdescent/hooks.json
+    configPath: "/home/you/.dsh/skills/agentdescent/hooks.json"
 ```
+
+`configPath` is the absolute path of the `hooks.json` that this install wrote
+(`$DSH_HOME/skills/agentdescent/hooks.json`, or under `--home`): the
+`@deepseek-ai/dsh-hooks-claude-code` bridge reads it with a plain
+`readFileSync`, which does not expand `~` (#1388).
 
 The env block is not optional and is the one DSH-specific trap: without it the
 MCP server starts with no provider credentials, `doctor` reports every reflector

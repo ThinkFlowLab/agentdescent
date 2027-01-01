@@ -20,7 +20,7 @@
 ## Install
 
 ```bash
-pip install "agentdescent[mcp]>=0.11.0"
+pip install "agentdescent[mcp]>=0.13.0"
 agentdescent demo                         # a complete evolution, offline, no API key, ~10 s
 agentdescent doctor                       # which agent CLIs and provider keys this machine has
 ```
@@ -79,7 +79,7 @@ print(result.rendered, result.final_reward, result.error)
 To point the same loop at a file or directory:
 
 ```bash
-agentdescent init ./my-skill --data cases.jsonl --out spec.json
+agentdescent init ./my-skill --data cases.jsonl --out spec.json --model <model> [--base-url <url>]
 agentdescent plan spec.json            # validates and prices it; runs nothing
 agentdescent plan spec.json --probe    # one minimal call per model; if it refuses, stop
 agentdescent evolve spec.json --max-calls N --detach  # N from the plan's upper bound

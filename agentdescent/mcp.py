@@ -32,6 +32,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import secrets
 import threading
 from typing import Annotated, Any, Dict, List, Optional, Sequence, Tuple
@@ -97,9 +98,9 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
     "demo": (
         # Keep this list in lockstep with demo.OFFLINE_ALGORITHMS / --help
         # and demo.skip_reason; evoskill runs offline (#1107, #934).
-        "Run the packaged zero-key offline demo and return the same payload as "
-        "`agentdescent demo --json` (ok, run_id, initial_reward, final_reward, "
-        "learned, next). Optional `algorithm` names a card that runs offline "
+        "Run the packaged zero-key offline demo and return a payload with "
+        "`ok`, `run_id`, `initial_reward`, `final_reward`, `learned`, and "
+        "`next`. Optional `algorithm` names a card that runs offline "
         "(archive_selection, evoskill, gepa, dgm, ace, skillopt, rrsi). "
         "evoskill defaults to the `skill_library` fixture. Optional `kind` "
         "selects the offline fixture (`text`, `skill_dir`, or `skill_library`) "
@@ -108,20 +109,28 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "write the user's files. Call this when the user wants to see "
         "AgentDescent work, has no cases or key yet, or wants to know whether "
         "a named card can run — before doctor / plan / start. This is a short "
-        "synchronous smoke, not a detached start."),
+        "synchronous smoke, not a detached start. After a run, `next` names "
+        "Path A tools (`show`, `apply` with dry_run=true and `to` under an "
+        "allowed write root when the demo fixture is outside the default "
+        "allowlist, then "
+        "`algorithm_spec`, or `list_algorithms` then `algorithm_spec` when no "
+        "card was named), not CLI verbs. A card that cannot run offline "
+        "returns `ok: false` and names `algorithm_spec` rather than a CLI "
+        "run recipe."),
     "doctor": (
         "Check what this machine can run: which worker agent CLIs (claude, codex, dsh, "
         "opencode) "
         "are on PATH, which provider keys are set, whether a container engine and the "
         "git ledger are available, host skill/MCP install state, and which AgentDescent "
-        "version and Python interpreter this server runs (compare with the shell's "
-        "`agentdescent doctor` when results differ). Optional `home` is the same probe "
-        "directory as `agentdescent doctor --home` / `install --home`. Call this FIRST, "
+        "version and Python interpreter this server runs. Optional `home` is the "
+        "probe directory for host skill and MCP install state. Call this FIRST, "
         "before planning a run, and tell the user what is missing instead of starting a "
         "run that fails on round one."),
     "list_algorithms": (
         "List Algorithm *cards* a spec can ask for (`algorithm` field): name, summary, "
-        "kinds, fidelity, and surface=card. Pass `kind` to filter to cards that run on "
+        "kinds, fidelity, and surface=card. Each card's `run` names `algorithm_spec` "
+        "with the path, cases, and model and base_url (never guess those), not a CLI "
+        "`algorithms run` recipe. Pass `kind` to filter to cards that run on "
         "that host artifact (text/skill_dir/…). Same-name examples/<algo>/ research "
         "ports are NOT listed — they are source-only and may differ in fidelity. Call "
         "when the user names a method or asks what exists; if they named none, the "
@@ -131,18 +140,20 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "the first and best adopted reward, the gain, the adoption that set the "
         "best, and how many adoptions have happened since. Use it when the user "
         "asks whether the system is still getting better or has plateaued; it is "
-        "read-only and costs no model calls. `--archive` is the consolidation "
+        "read-only and costs no model calls. `archive` is the consolidation "
         "archive, not a run store."),
     "describe_algorithm": (
         "One Algorithm card: summary, kinds, fidelity, surface=card, source, extra "
-        "cost, params, and — when a same-name examples/<name>/ research port exists — "
-        "research_port + fidelity_note so you do not claim paper fidelity for a "
-        "mechanism slice. Call before setting `algorithm: {name, params}`. Same data "
-        "as `agentdescent algorithms show <name>`."),
+        "cost, params, `run` (call `algorithm_spec` with the name, path, cases, "
+        "and model and base_url; never guess those), and — when a same-name examples/<name>/ "
+        "research port exists — research_port + fidelity_note so you do not claim "
+        "paper fidelity for a mechanism slice. Call before setting "
+        "`algorithm: {name, params}` or calling algorithm_spec. An "
+        "unknown name's `error` names "
+        "`list_algorithms`, not `agentdescent algorithms list`."),
     "algorithm_spec": (
-        "Build and plan a starter spec for one named algorithm on the user's target "
-        "-- the MCP form of `agentdescent algorithms run NAME PATH [cases]`. Pass the "
-        "algorithm `name` (from list_algorithms), the absolute target `path`, and the "
+        "Build and plan a starter spec for one named algorithm on the user's target. "
+        "Pass the algorithm `name` (from list_algorithms), the absolute target `path`, and the "
         "absolute `cases` JSONL; `params` is the algorithm's params as an object "
         "(check describe_algorithm first), and `rounds`/`workers` = 1/1 is a quick "
         "trial. It writes the spec file under the operator's write allowlist "
@@ -152,8 +163,20 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "a directory target -- and returns the plan estimate plus `spec`, the dict "
         "to pass to start after a probed plan and a yes. It starts nothing and "
         "does not probe or set a per-call cap: after it returns, call "
-        "`plan(spec, probe=true)` (or `plan --probe`); if the probe refuses, "
+        "`plan(spec, probe=true)`; if the probe refuses, "
         "give the user `next` and do not start (`ok: false`, `ready: false`). "
+        "If planning the written spec fails because `model` / `base_url` "
+        "are still placeholders, `warnings`, `error`, and `next` name "
+        "re-calling `algorithm_spec` with `model` and `base_url` (never "
+        "guess those), not CLI `--model` / `--base-url` or `init`, and do "
+        "not start. If planning the written spec fails for another reason, "
+        "`next` names a fix of that spec and then `plan(spec, probe=true)`, "
+        "not a CLI `plan` command. "
+        "An unknown name or a kind mismatch `error` names `list_algorithms` "
+        "(with `kind` when the kind is known) and, when a one-file text "
+        "retry applies, `algorithm_spec` with `kind=text`, `path`, `cases`, "
+        "and `model` and `base_url` (never guess those), not CLI "
+        "`algorithms list` / `algorithms run` / `init` / `demo --kind`. "
         "Show the estimate, get a yes, then `start` with `max_calls` (and "
         "`max_usd` beside `usd_per_call` when a price is known), starting at "
         "the plan's `agent_calls_upper_bound` (or smaller for a trial). "
@@ -167,17 +190,26 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "budget (budget is only checked between rounds). When the spec has an "
         "`algorithm`, the resolved name/params are echoed. Pass probe=true to send "
         "one minimal call per model-backed agent (the same preflight as "
-        "`plan --probe`); a refusal returns `probe`, and prints the same refusal "
+        "`plan(spec, probe=true)`); a refusal returns `probe`, and prints the same refusal "
         "contract as the CLI (`ok: false`, `ready: false`) with `next` naming the "
-        "fix, so do not call start then. Pass max_calls (and/or max_usd with "
+        "fix in tool language (`doctor`, `plan(..., probe=true)`), not a CLI "
+        "`plan --probe` or `agentdescent doctor`, so do not call start then. A missing-CLI "
+        "or similar refusal's `error` names `doctor`, not "
+        "`agentdescent doctor`. "
+        "Pass max_calls (and/or max_usd with "
         "usd_per_call) to cap the run at the model call; the reply's `call_limit` is "
-        "what start would enforce. Show the user the "
+        "what start would enforce. A successful call without probe returns "
+        "`next` naming `plan(spec, probe=true)` and then `start` with "
+        "`max_calls` from the estimate (or `<N>` if none). A successful "
+        "call with probe=true returns `next` naming only that capped "
+        "`start` after a successful probe. Show the user the "
         "spec and the estimate and get a yes before calling start."),
     "start": (
         "Start an evolution run in the background and return its run_id at once. The run "
         "is a detached process; poll `status` about once per round (not more often) and "
         "read `show` when it is done. Never call start without having shown the user the "
-        "plan. A run costs real agent calls: rounds x n_workers x tasks. Pass max_calls "
+        "plan. A refusal's `error` names `doctor`, not "
+        "`agentdescent doctor`. A run costs real agent calls: rounds x n_workers x tasks. Pass max_calls "
         "(and/or max_usd with usd_per_call) to stop it at that many model calls; a bad "
         "value refuses before any run exists, and an operator ceiling lowers the number "
         "rather than raising it. When the spec has "
@@ -196,7 +228,7 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "written, extra files, backups); for text, the evolved instruction. Also the "
         "outcomes() histogram that says why proposals were committed or refused. Pass the "
         "run_id from start, or `latest`/`last` for the newest run (same as the CLI). "
-        "Explain what changed and why; do not paste the whole tree."),
+        "Explain what changed and why; do not paste the whole tree. `apply_plan` and refusals name Path A fields (`to`, `from`, `install_to`), not CLI flags such as `--to FILE`."),
     "diagnose": (
         "Explain why a run ended where it did: solved, seed-already-solved, "
         "partial-improvement, running, "
@@ -204,17 +236,27 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "gate-rejected, no-improvement or unknown, with bounded evidence and the next "
         "step. `run_id` may be `latest` or `last` for the newest run (same as the CLI). "
         "Call this after `show` when the run learned little, instead of guessing "
-        "from the outcome histogram."),
+        "from the outcome histogram. "
+        "`recommendations` name Path A tools (show, apply with dry_run=true, "
+        "or apply with dry_run=true and `to` under an allowed write root "
+        "when the run's target is outside the write allowlist, "
+        "resume, status, doctor, plan, diagnose), not CLI verbs such as "
+        "`agentdescent show` or `watch`; a still-running run is followed with "
+        "status, then diagnose when it ends."),
     "apply": (
         "DESTRUCTIVE: write an evolved artifact back over a target. Pass `run_id` to "
         "install a finished run's result (`latest`/`last` = newest run, same as the CLI; optional `to` / `install_to` overrides the run's target; `install_to` accepts a directory path or a host name/alias: `claude-code`, `codex`, `opencode`, `dsh`, `grok-bot`), OR "
         "pass `from` + `to`/`install_to` to install an on-disk artifact such as a campaign "
-        "`final_target` -- same rules as CLI `apply --from` (`from` requires `to` or `install_to`; mutually "
+        "`final_target` -- same rules as apply with `from` (`from` requires `to` or `install_to`; mutually "
         "exclusive with `run_id`; symlinks refused; `grok-bot` never writes and returns manual save paths). Backs the original up first unless "
         "backup=false. Ask the user explicitly before calling this; use dry_run=true to "
         "preview. Returns written / unchanged / backup; `noop: true` means the target "
         "already matched, so nothing was written and no backup exists -- tell the user "
-        "nothing changed. Otherwise tell them the backup path afterwards."),
+        "nothing changed. Otherwise tell them the backup path afterwards. "
+        "Refusals name Path A fields (`to`, `from`, `install_to`), not CLI "
+        "flags; a grok-bot refusal tells the host to call apply with `to` "
+        "(not `agentdescent apply --to`) and then ask Grok Bot to save the "
+        "listed files."),
     "cancel": (
         "Stop a running evolution and every worker agent it started. `run_id` may be "
         "`latest` or `last` for the newest run (same as the CLI). The run keeps its "
@@ -224,7 +266,13 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "picks up where it left off). `run_id` may be `latest` or `last` for the newest "
         "run (same as the CLI). Refuses, with the provider's reset time when it named "
         "one, a run whose last failure was a spent quota (`QuotaExhausted`): wait for "
-        "that reset, or pass `force=true` to retry now. Returns the new status."),
+        "that reset, or pass `force=true` to retry now, not `--force`. A "
+        "missing-host refusal names `doctor`, not `agentdescent doctor`. "
+        "A call cap the caller gave the run (`start(max_calls=N)`) is kept as a total "
+        "over all its launches: once spent, the resumed run stops before its first "
+        "call and says so; pass `max_calls=M` to continue with a new total cap of M "
+        "(#1375). "
+        "Returns the new status."),
     "audit_status": (
         "Read a sparse-audit JSONL: how biased the run's cheap verifier is against ground "
         "truth (`delta_hat`), how *scattered* that error is (`resid_sd` -- the number the "
@@ -367,8 +415,8 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "result with `released: false`; ask the user before treating any release as "
         "final. Pass `lineage` to persist and extend the receipt graph."),
     "release_verify": (
-        "Read-only: verify a signed release receipt written by `agentdescent "
-        "release --json`. Recomputes the HMAC over the embedded manifest, so an "
+        "Read-only: verify a signed release receipt written by the `release` "
+        "tool. Recomputes the HMAC over the embedded manifest, so an "
         "edited artifact hash, evidence or signature fails; `valid: false` is a "
         "normal result with a reason, not an error. Pass `key_id` to pin the "
         "expected signer, and `lineage` to require the artifact node to carry the "
@@ -381,21 +429,21 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
         "every `check` with its status. Pass `audit` (a MetaAuditStore JSONL) to check "
         "verifier bias -- without it that check is a warning, not a pass. `archive` "
         "defaults to $AGENTDESCENT_HOME/archive; a missing one is an error and is never "
-        "created. Same data as `agentdescent safety --json`. Relay the verdict and "
-        "every non-ok check before the user seeds from the archive."),
+        "created. Relay the verdict and every non-ok check before the user seeds "
+        "from the archive."),
     "portfolio": (
         "Read-only: rank a consolidation archive's layers by return per cost and "
         "propose how to split the next budget window between them (`reallocated`, "
         "with a `reasons` line per layer). Only reports the suggestion; nothing is "
         "written or applied. `archive` defaults to $AGENTDESCENT_HOME/archive; a missing "
-        "or empty one is an error. Same data as `agentdescent portfolio --json`."),
+        "or empty one is an error."),
     "audit_trace": (
         "Read-only: trace one archived adoption (`run_id`) through its evidence rings "
         "-- archive record, meta-gain audit, inner-reward audit -- and say whether the "
         "chain is `verified`, with each link's status and reason. Pass `meta_audit` / "
         "`inner_audit` store paths for those rings; a ring with no store is reported as "
-        "missing evidence, not as passing. Same data as `agentdescent audit <run_id> "
-        "--json` (the CLI's --harness ring needs a module reference and is CLI-only)."),
+        "missing evidence, not as passing. The CLI `audit --harness` ring needs a "
+        "module reference and is not available on this tool."),
     "audit_drift": (
         "Chart the correction across verifier versions with an EWMA control chart. A "
         "`bias-up` signal means the loop is finding answers the verifier likes and the "
@@ -414,17 +462,635 @@ TOOL_DESCRIPTIONS: Dict[str, str] = {
 }
 
 
+def _first_run_next(payload: Dict[str, Any], *, lead: str = "",
+                    already_probed: bool = False) -> str:
+    """The host-facing first-run ``next``: probe, then a capped ``start`` (#1296).
+
+    MCP tools speak tool names, not CLI verbs. The bound is the plan's own
+    ``estimate.agent_calls_upper_bound``; ``<N>`` is the placeholder when
+    that number is not known yet (the same convention as the CLI ``<N>``).
+
+    #1303: when this invocation already probed, ``next`` is the capped
+    ``start`` only, matching how the CLI ``plan --probe`` drops the
+    preflight after a successful probe (#1217).
+    """
+    calls = (payload.get("estimate") or {}).get("agent_calls_upper_bound")
+    cap = (str(int(calls)) if isinstance(calls, (int, float))
+           and not isinstance(calls, bool) and calls > 0 else "<N>")
+    start = f"call start with `spec` and max_calls={cap}"
+    if already_probed:
+        return f"{lead}{start}"
+    body = (f"call plan with `spec` and probe=true; if that refuses, follow "
+            f"its next and do not start; otherwise {start}")
+    return f"{lead}{body}"
+
+
+def _failed_plan_next() -> str:
+    """Host-facing ``next`` when ``algorithm_spec`` wrote a spec that plan refused (#1305).
+
+    The CLI retry is ``agentdescent plan <path> --probe``. Hosts should
+    call the ``plan`` tool, not a CLI verb, and must not start.
+    """
+    return (
+        "fix the written spec, then call plan with that spec and "
+        "probe=true; if that refuses, follow its next and do not start"
+    )
+
+
+def _placeholder_refusal_next() -> str:
+    """Host-facing ``next`` when ``algorithm_spec`` left model/URL placeholders (#1319).
+
+    The CLI warning says ``re-run with `--model` / `--base-url``` and the
+    failed-plan retry is to edit the spec and ``plan --probe``. Hosts should
+    re-call this tool with ``model`` and ``base_url`` (never guess those)
+    and must not start.
+    """
+    return (
+        "re-call algorithm_spec with `model` and `base_url` (never guess those) "
+        "and do not start"
+    )
+
+
+def _data_repair_next(data_step: str, *, placeholder: bool = False) -> str:
+    """Host-facing ``next`` when ``algorithm_spec``'s plan refused the cases file (#1382).
+
+    The written spec is fine; the cases file needs rows or needs to exist.
+    With unfilled placeholders too, hosts re-call this tool with ``model``
+    and ``base_url`` instead of planning.
+    """
+    if placeholder:
+        return (f"{data_step}, then re-call algorithm_spec with `model` and "
+                "`base_url` (never guess those) and do not start")
+    return (f"{data_step}, then call plan with the written spec and "
+            "probe=true; if that refuses, follow its next and do not start")
+
+
+def _is_placeholder_refusal(result: Dict[str, Any]) -> bool:
+    """True when the ``algorithm_spec`` failure is still-unfilled placeholders (#1319)."""
+    err = result.get("error")
+    return isinstance(err, str) and "is still the placeholder" in err
+
+
+def _path_outside_write_dirs(path: Optional[str],
+                             write_dirs: Optional[Sequence[str]]) -> bool:
+    """True when ``path`` is set and not under any allowed write root (#1339).
+
+    Used so MCP ``demo`` / ``diagnose`` do not recommend a bare ``apply``
+    that the default allowlist will refuse. An empty allowlist refuses
+    every path. A missing path is not classified as outside, so a
+    diagnose report with no target keeps today's wording.
+    """
+    if not path or not isinstance(path, str) or not path.strip():
+        return False
+    from .surface_common import SurfaceError, ensure_write_path
+
+    try:
+        ensure_write_path(path, name="to", allow=tuple(write_dirs or ()))
+    except SurfaceError:
+        return True
+    return False
+
+
+def _mcp_apply_preview_next(*, needs_to: bool) -> str:
+    """Host-facing ``apply`` preview step; require ``to`` when refused (#1339)."""
+    if needs_to:
+        return (
+            "call apply with this run_id, dry_run=true, and "
+            "to=<a path under an allowed write root> to preview the write"
+        )
+    return "call apply with this run_id and dry_run=true to preview the write"
+
+
+def _mcp_demo_next(payload: Dict[str, Any],
+                   *,
+                   write_dirs: Optional[Sequence[str]] = None) -> List[str]:
+    """Host-facing ``next`` after MCP ``demo`` finishes a run (#1307, #1339).
+
+    ``demo_payload`` is shared with the CLI, so its ``next`` names
+    ``agentdescent show`` / ``algorithms run`` / ``init`` / ``plan --probe``
+    / ``evolve``. Hosts should call Path A tools, not a CLI they may not
+    have. ``algorithm_spec`` already returns the probed, capped first-run
+    ``next``, so this list stops there and tells the host to follow it.
+    When the demo fixture is outside the operator's write allowlist, the
+    apply step also names ``to`` under an allowed root, so the host is
+    not sent to a call the default confinement will refuse. The CLI
+    ``demo`` / ``demo --json`` next is unchanged.
+    """
+    inspect = [
+        "call show with this run_id",
+        _mcp_apply_preview_next(
+            needs_to=_path_outside_write_dirs(
+                payload.get("dir") if isinstance(payload.get("dir"), str)
+                else None,
+                write_dirs)),
+    ]
+    if payload.get("algorithm"):
+        own = (
+            "to run this card on the user's data, call algorithm_spec with "
+            "the name, their path and cases, and model and base_url (never "
+            "guess those), plus rounds=1 and workers=1; if that refuses, "
+            "follow its next and do not start; otherwise follow its next"
+        )
+    else:
+        own = (
+            "to run on the user's data, call list_algorithms and then "
+            "algorithm_spec with the card they pick, their path and cases, "
+            "and model and base_url (never guess those), plus rounds=1 and "
+            "workers=1; if that refuses, follow its next and do not start; "
+            "otherwise follow its next"
+        )
+    return [*inspect, own]
+
+
+def _mcp_run_recipe(text: str) -> str:
+    """Rewrite the shared CLI ``run`` recipe into Path A tool language (#1313).
+
+    ``Algorithm.describe()`` is shared with the CLI, so ``run`` is
+    ``agentdescent algorithms run NAME TARGET CASES --model <model>
+    [--base-url <url>]``. Hosts should call ``algorithm_spec``, not a
+    CLI they may not have. The CLI ``algorithms show`` / list recipe
+    is unchanged. No model name is guessed.
+    """
+    prefix = "agentdescent algorithms run "
+    suffix = " <your-cases.jsonl> --model <model> [--base-url <url>]"
+    if not text.startswith(prefix):
+        return text
+    rest = text[len(prefix):]
+    if rest.endswith(suffix):
+        head = rest[:-len(suffix)]
+        name, sep, target = head.partition(" ")
+        if sep and name and target:
+            return (
+                f"call algorithm_spec with name={name}, path={target}, "
+                f"cases=<your-cases.jsonl>, and model and base_url "
+                f"(never guess those)"
+            )
+    return (
+        "call algorithm_spec with the name, their path and cases, "
+        "and model and base_url (never guess those)"
+    )
+
+
+def _mcp_algorithm_card(card: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy a card and rewrite its ``run`` field for MCP hosts (#1313)."""
+    out = dict(card)
+    run = out.get("run")
+    if isinstance(run, str):
+        out["run"] = _mcp_run_recipe(run)
+    return out
+
+
+def _mcp_cards_note(note: str) -> str:
+    """Rewrite the shared list note's CLI ``--kind`` into the Path A field (#1321)."""
+    return note.replace("Filter with --kind / kind=", "Filter with `kind`")
+
+
+def _mcp_demo_error(message: str) -> str:
+    """Rewrite a demo CLI refusal into tool language (#1307, #1323).
+
+    The shared ``demo_payload`` error tells the operator to run
+    ``agentdescent algorithms run … --model / --base-url``, or names
+    ``demo --kind`` / ``demo --algorithm`` / ``agentdescent algorithms
+    list``. Hosts should call ``algorithm_spec``, pass ``kind`` /
+    ``algorithm``, or call ``list_algorithms``, not a CLI they may not
+    have. The live-model sentence is rewritten first; remaining kind
+    and name refusals go through ``_mcp_gate_wording``. No model name
+    is guessed. The CLI ``demo`` wording is unchanged.
+    """
+    marker = "Run it for real with `agentdescent algorithms run "
+    idx = message.find(marker)
+    if idx >= 0:
+        message = (
+            message[:idx]
+            + "Run it for real by calling algorithm_spec with the name, "
+              "their path and cases, and model and base_url (never guess "
+              "those). Call describe_algorithm first for its parameters"
+        )
+    rewritten = (
+        message
+        .replace("demo --kind must be", "kind must be")
+        .replace("demo --kind skill_library does not",
+                 "demo with kind=skill_library does not")
+        .replace("demo --kind skill_dir does not",
+                 "demo with kind=skill_dir does not")
+        .replace("demo --kind text:", "demo with kind=text:")
+        .replace("demo --algorithm:", "demo:")
+        .replace("or omit --algorithm", "or omit `algorithm`")
+    )
+    return _mcp_gate_wording(rewritten)
+
+
+def _mcp_probe_failed_next(text: str) -> str:
+    """Rewrite a shared probe-repair sentence into tool language (#1309).
+
+    ``first_failed_next`` is shared with the CLI, so a ProviderConfigError
+    says ``re-run plan --probe`` and a generic refusal says
+    ``run `agentdescent doctor`, then re-run plan --probe``. Hosts should
+    call ``doctor`` and ``plan(..., probe=true)``, not CLI verbs. Already
+    tool-neutral repairs (subscription / quota) are left alone. The CLI
+    ``plan --probe`` next is unchanged.
+    """
+    rewritten = text.replace(
+        "run `agentdescent doctor`, then re-run plan --probe",
+        "call doctor, then call plan with `spec` and probe=true",
+    )
+    return rewritten.replace(
+        "re-run plan --probe",
+        "call plan with `spec` and probe=true",
+    )
+
+
+def _mcp_diagnose_recommendations(
+        recs: List[Any], run_id: str, *,
+        target: Optional[str] = None,
+        write_dirs: Optional[Sequence[str]] = None) -> List[str]:
+    """Rewrite shared diagnose recommendations into Path A tool language (#1311, #1339).
+
+    ``diagnose_payload`` is shared with the CLI, so its recommendations name
+    ``agentdescent show`` / ``apply --dry-run`` / ``resume`` / ``watch`` /
+    ``diagnose`` / ``doctor``. Hosts should call Path A tools, not a CLI they
+    may not have. There is no ``watch`` tool; a still-running run is followed
+    with ``status``, then ``diagnose`` when it ends. When the run's target
+    is outside the write allowlist, the apply recommendation also names
+    ``to`` under an allowed root. The CLI ``diagnose`` / ``diagnose --json``
+    recommendations are unchanged.
+    """
+    needs_to = _path_outside_write_dirs(target, write_dirs)
+    return [_mcp_diagnose_recommendation(str(item), run_id, needs_to=needs_to)
+            for item in recs]
+
+
+def _mcp_diagnose_recommendation(text: str, run_id: str, *,
+                                 needs_to: bool = False) -> str:
+    """Rewrite one shared diagnose recommendation into tool language (#1311, #1339)."""
+    rewritten = text
+    apply_rewrite = (
+        "call apply with this run_id, dry_run=true, and "
+        "to=<a path under an allowed write root>, then call apply "
+        "without dry_run with the same to"
+        if needs_to else
+        "call apply with this run_id and dry_run=true, then call apply "
+        "without dry_run"
+    )
+    # More specific CLI phrases first so a shorter token cannot eat them.
+    replacements = (
+        (f"`agentdescent apply {run_id} --dry-run`, then rerun it without --dry-run",
+         apply_rewrite),
+        (f"inspect the remaining failures in `agentdescent show {run_id} --json`",
+         "call show with this run_id and inspect the remaining failures"),
+        (f"read status.json (`agentdescent show {run_id}`) for the first failure",
+         "call show with this run_id for the first failure"),
+        (f"`agentdescent show {run_id}`",
+         "call show with this run_id"),
+        (f"follow it with `agentdescent watch {run_id}`, then "
+         f"`agentdescent diagnose {run_id}` when it ends",
+         "poll it with status, then call diagnose when it ends"),
+        (f"`agentdescent resume {run_id} --max-calls <N>`",
+         "call resume with this run_id and max_calls=<N>"),
+        ("`agentdescent evolve <spec>`",
+         "`start` with the spec"),
+        (f"`agentdescent resume {run_id}`",
+         "call resume with this run_id"),
+        ("run `agentdescent doctor` before retrying",
+         "call doctor before retrying"),
+        ("(`agentdescent doctor`)",
+         "(call doctor)"),
+        ("run `show --json` and read samples/rejected",
+         "call show with this run_id and read samples/rejected"),
+        ("re-run `plan` with the same data",
+         "call plan with the same spec"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    return rewritten
+
+
+def _mcp_empty_store_wording(text: str) -> str:
+    """Rewrite the shared empty-store latest/last CLI hint into Path A tools (#1327).
+
+    ``resolve_run_id`` is shared with the CLI, so an empty store says
+    ``start one with `agentdescent demo` or `agentdescent evolve```.
+    Hosts should call ``demo`` or ``start``, not a CLI they may not have.
+    The CLI wording is unchanged.
+    """
+    return text.replace(
+        "start one with `agentdescent demo` or `agentdescent evolve`",
+        "call `demo` or call `start` with a spec",
+    )
+
+
+def _mcp_apply_wording(text: str) -> str:
+    """Rewrite shared apply/show CLI flags into Path A field names (#1315).
+
+    ``apply_payload`` / ``show_payload`` / ``_grok_bot_apply_message`` are
+    shared with the CLI, so refusals name ``--to FILE``, ``--from``,
+    ``--install-to``, ``--home``, and ``agentdescent apply … --to …``.
+    Hosts should use the Path A fields ``to`` / ``from`` / ``install_to``
+    / ``home`` and the ``apply`` / ``show`` tools, not a CLI they may not
+    have. The CLI ``apply`` / ``show`` wording is unchanged.
+    """
+    text = _mcp_empty_store_wording(text)
+    if text == "--to PATH":
+        return "to"
+
+    def _cli_apply(match: re.Match[str]) -> str:
+        dest = match.group(2)
+        return (
+            f"call apply with this run_id and to={dest} "
+            "(do not pass install_to=grok-bot)"
+        )
+
+    rewritten = text.replace(
+        "materialize with `agentdescent apply <run_id> --to <dir>`",
+        "materialize by calling apply with the run_id and to=<dir> "
+        "(do not pass install_to=grok-bot)",
+    )
+    rewritten = re.sub(
+        r"`agentdescent apply ([^` ]+) --to ([^`]+)`",
+        _cli_apply,
+        rewritten,
+    )
+    replacements = (
+        ("pass --to FILE to write it to a file, or read it with `show`",
+         "pass to set to a file, or read it with show"),
+        ("pass --to PATH to write the rule, or read it with `show`",
+         "pass to set to a path to write the rule, or read it with show"),
+        ("pass --to FILE to write it to a file",
+         "pass to set to a file"),
+        ("pick another --to",
+         "pick another to path"),
+        ("--to/--install-to",
+         "to/install_to"),
+        ("--install-to",
+         "install_to"),
+        ("--from",
+         "from"),
+        ("--to",
+         "to"),
+        ("--home",
+         "home"),
+        ("--dry-run",
+         "dry_run=true"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    return rewritten
+
+
+def _mcp_apply_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite host-facing apply/show wording in a returned payload (#1315)."""
+    err = payload.get("error")
+    if isinstance(err, str):
+        payload["error"] = _mcp_apply_wording(err)
+    notes = payload.get("notes")
+    if isinstance(notes, list):
+        payload["notes"] = [
+            _mcp_apply_wording(n) if isinstance(n, str) else n for n in notes]
+    elif isinstance(notes, str):
+        payload["notes"] = _mcp_apply_wording(notes)
+    plan = payload.get("apply_plan")
+    if isinstance(plan, dict):
+        payload["apply_plan"] = {
+            k: (_mcp_apply_wording(v) if isinstance(v, str) else v)
+            for k, v in plan.items()
+        }
+    return payload
+
+
+def _mcp_algorithm_error_wording(text: str) -> str:
+    """Rewrite shared algorithm-name / kind-mismatch CLI hints into Path A tools (#1321).
+
+    ``_unknown_algorithm_message`` and ``kind_mismatch_message`` are shared
+    with the CLI, so a refusal says ``(see `agentdescent algorithms list`)``,
+    ``(agentdescent algorithms list --kind K)``, ``omit --algorithm``,
+    ``agentdescent algorithms run … --kind text --model``, ``agentdescent
+    init … --algorithm``, or ``agentdescent demo --kind text --dir``.
+    Hosts should call ``list_algorithms`` (with ``kind`` when it is
+    known) or ``algorithm_spec`` with ``kind=text``, ``path``, ``cases``,
+    and ``model`` and ``base_url``, not a CLI they may not have. The CLI
+    ``algorithms show`` / ``run`` / ``init`` wording is unchanged.
+    """
+    rewritten = text.replace(
+        "(see `agentdescent algorithms list`)",
+        "(call list_algorithms)",
+    )
+    rewritten = rewritten.replace(
+        "omit --algorithm for the default loop",
+        "omit the algorithm for the default recipe",
+    )
+    rewritten = re.sub(
+        r"\(agentdescent algorithms list --kind ([^)]+)\)",
+        r"(call list_algorithms with kind=\1)",
+        rewritten,
+    )
+
+    def _run_retry(match: re.Match[str]) -> str:
+        return (
+            f"call algorithm_spec with name={match.group(1)}, "
+            f"path={match.group(2)}, kind=text, cases, and model and "
+            f"base_url (never guess those)"
+        )
+
+    rewritten = re.sub(
+        r"agentdescent algorithms run (\S+) (.+?) --kind text "
+        r"--model <model> \[--base-url <url>\]",
+        _run_retry,
+        rewritten,
+    )
+
+    def _init_retry(match: re.Match[str]) -> str:
+        return (
+            f"call algorithm_spec with name={match.group(2)}, "
+            f"path={match.group(1)}, kind=text, cases, and model and "
+            f"base_url (never guess those)"
+        )
+
+    rewritten = re.sub(
+        r"agentdescent init (.+?) --kind text \.\.\. --algorithm (\S+) "
+        r"--model <model> \[--base-url <url>\]",
+        _init_retry,
+        rewritten,
+    )
+    rewritten = rewritten.replace(
+        "`agentdescent demo --kind text --dir <dir>`",
+        "a `demo` call with kind=text",
+    )
+    # #1333: the #1251 compose note names CLI demo --algorithm / --dir.
+    # Path A demo has `algorithm` and no dir field (it writes to the store).
+    rewritten = re.sub(
+        r"or start from the cases `agentdescent demo --algorithm ([^`]+) --dir <dir>` writes",
+        r"or start from the cases a `demo` call with algorithm=\1 writes",
+        rewritten,
+    )
+    return rewritten
+
+
+def _mcp_gate_wording(text: str) -> str:
+    """Rewrite shared plan/start/resume/status CLI hints into Path A tools.
+
+    Covers #1317, #1319, #1323, #1325, #1329, #1331, #1333, #1335.
+
+    ``_missing_cli_messages``, ``_bare_opencode_gateway_messages``,
+    ``require_resume_not_quota_exhausted``, kind-guess hints,
+    ``_starter_model_warnings``, ``_placeholder_messages``,
+    ``text_target_dir_message``, the directory-kind file-target and
+    single-skill ``skill_library`` refusals (#1443/#1444),
+    ``resolve_kind(..., where="--kind")``,
+    the init reporter's worker-selection notes/warnings, and the
+    explicit-``agent`` refusals from ``init_agent_unknown`` /
+    ``init_agent_mismatch`` are shared with the CLI, so a refusal's
+    ``error`` or ``warnings`` (and ``algorithm_spec`` ``notes``) say
+    ``see `agentdescent doctor```, ``pass --force``, ``re-run init /
+    `algorithms run` with `--model` / `--base-url```, ``re-run with
+    `--model` / `--base-url```, ``that `init` wrote``, ``pass --kind``,
+    ``use --kind skill_dir / skill_library / agent_dir``, ``use --kind text``,
+    ``use --kind skill_dir`` / ``point --kind skill_library``, ``--kind must
+    be``, ``override with `--agent <ref>```, ``Run `agentdescent
+    doctor` … `--agent <ref>```, ``Export a provider key
+    (`agentdescent doctor` …) or pass `--key-env NAME```, ``--agent
+    {ref}:``, ``(`agentdescent doctor` lists them)``, ``did you mean
+    `--agent {ref}`?``, or ```--agent openai_compatible --model M
+    --key-env K```. Hosts should call ``doctor``, ``algorithm_spec``
+    with ``model`` and ``base_url``, ``agent``, or ``key_env``,
+    ``resume`` with ``force=true``, or pass ``kind``, not a CLI they
+    may not have, and should not be told the placeholders came from
+    ``init``. The shared #1251 compose note still names
+    ``agentdescent demo --algorithm {name} --dir <dir>``; hosts should
+    call ``demo`` with ``algorithm``. A stored run error may still name
+    ``(`agentdescent doctor`)``; hosts should call ``doctor``. The CLI
+    ``plan`` / ``evolve`` / ``resume`` / ``status`` / ``show`` /
+    ``diagnose`` / ``algorithms run`` / ``init`` / ``demo`` wording is
+    unchanged.
+    """
+    rewritten = _mcp_empty_store_wording(text)
+    replacements = (
+        # #1325 / #1329 / #1331: more specific doctor / worker / key /
+        # explicit-agent refusal phrases before shorter tokens such as
+        # see `agentdescent doctor` or omit --agent.
+        ("(`agentdescent doctor` lists them)",
+         "(call `doctor` for the list)"),
+        # #1335: leftover parenthetical after the "lists them" phrases.
+        ("(`agentdescent doctor`)", "(`doctor`)"),
+        ("`--agent openai_compatible --model M --key-env K`",
+         "re-call algorithm_spec with `agent` openai_compatible, "
+         "`model` M, and `key_env` K"),
+        ("Export a provider key (`agentdescent doctor` lists the ones it "
+         "knows), or pass `--key-env NAME` for one that is set",
+         "Export a provider key (call `doctor` for the ones it knows), "
+         "or re-call algorithm_spec with `key_env` for one that is set"),
+        ("Run `agentdescent doctor`, install a CLI, or re-run with "
+         "`--agent <ref>` / edit `agent.ref` before `plan`",
+         "Call `doctor`, install a CLI, or re-call algorithm_spec with "
+         "`agent` / edit `agent.ref` before `plan`"),
+        ("override with `--agent <ref>`",
+         "re-call algorithm_spec with `agent`"),
+        ("see `agentdescent doctor`", "call `doctor`"),
+        ("or omit --agent for the default", "or omit `agent` for the default"),
+        ("re-run init / `algorithms run` with `--model` / `--base-url`",
+         "call algorithm_spec with `model` and `base_url`"),
+        ("re-run with `--model` / `--base-url`",
+         "re-call algorithm_spec with `model` and `base_url`"),
+        ("pass `--model` / `--base-url`",
+         "pass `model` and `base_url`"),
+        ("that `init` wrote; put the real value there "
+         "(it comes from the user, never guess it)",
+         "that algorithm_spec wrote; re-call algorithm_spec with "
+         "`model` and `base_url` (the real values come from the user, "
+         "never guess them)"),
+        ("that `init` wrote", "that algorithm_spec wrote"),
+        ("pass --force", "pass force=true"),
+        # #1323: more specific --kind phrases before the generic `pass --kind`.
+        ("use --kind skill_dir / skill_library / agent_dir",
+         "pass `kind` as skill_dir, skill_library, or agent_dir"),
+        # #1443 / #1444: starter target checks are shared with the CLI.
+        ("or use --kind text to evolve the file as a single prompt",
+         "or pass `kind` as text to evolve the file as a single prompt"),
+        ("Use --kind skill_dir to evolve this single skill",
+         "Pass `kind` as skill_dir to evolve this single skill"),
+        ("or point --kind skill_library at a parent library directory",
+         "or pass `kind` as skill_library for a parent library directory"),
+        ("--kind must be", "kind must be"),
+        ("omit --kind or pass --kind skill_dir or --kind skill_library",
+         "omit `kind` or pass kind=skill_dir or kind=skill_library"),
+        ("omit --kind (the demo picks the text fixture) or pass --kind text",
+         "omit `kind` (the demo picks the text fixture) or pass kind=text"),
+        ("pass --kind", "pass `kind`"),
+    )
+    for old, new in replacements:
+        rewritten = rewritten.replace(old, new)
+    # #1331: dynamic --agent {ref} prefix and "did you mean" after the
+    # static example above, so `--agent openai_compatible --model …`
+    # is not eaten as a prefix.
+    rewritten = re.sub(
+        r"did you mean `--agent ([^`]+)`\?",
+        r"did you mean `agent` \1?",
+        rewritten,
+    )
+    rewritten = re.sub(r"--agent (\S+):", r"`agent` \1:", rewritten)
+    # #1321: unknown-name / kind-mismatch hints still name list / run CLI.
+    return _mcp_algorithm_error_wording(rewritten)
+
+
+def _mcp_text_fields(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    """Rewrite string or list-of-string fields through ``_mcp_gate_wording`` (#1333, #1335).
+
+    ``plan`` already rewrote hard-error text, but compose ``notes`` and
+    ``warnings`` (and a successful ``start``'s copy of those notes) were
+    returned as the CLI wrote them. Applying the same helper keeps one
+    wording pass. Unknown keys, and non-string items, are left alone.
+    """
+    for key in keys:
+        val = payload.get(key)
+        if isinstance(val, str):
+            payload[key] = _mcp_gate_wording(val)
+        elif isinstance(val, list):
+            payload[key] = [
+                _mcp_gate_wording(item) if isinstance(item, str) else item
+                for item in val
+            ]
+    return payload
+
+
+def _mcp_stored_run_wording(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite stored run text that status/show/diagnose return (#1335).
+
+    ``start`` writes compose ``notes`` and later ``error`` / ``stop_detail``
+    into ``status.json`` in the shared CLI wording, which is what the CLI
+    ``status`` / ``show`` / ``diagnose`` must keep. MCP ``plan`` / ``start``
+    already rewrite the fields they return (#1333); a later ``status`` poll,
+    ``show``, or ``diagnose`` still returned that stored text unchanged.
+    Hosts should see Path A tools/fields. The file on disk is left alone.
+    """
+    payload = _mcp_text_fields(
+        payload, "error", "notes", "stop_detail", "warnings", "note",
+        "summary")
+    evidence = payload.get("evidence")
+    if isinstance(evidence, dict):
+        payload["evidence"] = {
+            key: (_mcp_gate_wording(val) if isinstance(val, str) else val)
+            for key, val in evidence.items()
+        }
+    return payload
+
+
 def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
     """Add the #1048 preflight to a successful ``plan`` when asked (#1094).
 
     The body is the same ``probe_payload`` the CLI's ``plan --probe`` runs, so
-    a host gets the same rows and the same repair sentence instead of a second
-    implementation. A refusal prints the one contract both surfaces carry
-    (#1175): ``ok: false``, ``ready: false`` and ``next`` replaced with that
+    a host gets the same rows and the same repair instead of a second
+    implementation. A refusal prints the contract both surfaces carry
+    (#1175): ``ok: false``, ``ready: false``, and ``next`` replaced with that
     repair, so a host following ``next`` must not start a run that cannot work
-    and a host porting its check from the CLI reads the same keys. ``probe`` is
-    added only when the caller asked for it -- plain ``plan`` stays the free
-    call that sends nothing, and has no ``ready`` key.
+    and a host porting its check from the CLI reads the same keys. A success
+    sets ``next`` to the capped ``start`` only (#1303), so the host is not
+    told to probe again and is not left without a cap. When the shared
+    repair would name CLI verbs (``plan --probe``, ``agentdescent doctor``),
+    MCP rewrites ``next`` (and the failed row's ``next``) into tool language
+    (#1309), the same surface split the successful next already has.
+    Subscription and quota sentences stay shared because they are already
+    tool-neutral. ``probe`` is added only when the caller asked for it --
+    plain ``plan`` stays the free call that sends nothing, and has no
+    ``ready`` key.
     """
     from .probe import first_failed_next, probe_payload
 
@@ -433,7 +1099,17 @@ def _with_probe(payload: Dict[str, Any], spec: EvolveSpec) -> Dict[str, Any]:
     payload["ready"] = bool(result.get("ok", True))
     if not payload["ready"]:
         payload["ok"] = False
-        payload["next"] = first_failed_next(result)
+        payload["next"] = _mcp_probe_failed_next(first_failed_next(result))
+        rows = result.get("rows")
+        if isinstance(rows, list):
+            result["rows"] = [
+                {**row, "next": _mcp_probe_failed_next(row["next"])}
+                if isinstance(row, dict) and isinstance(row.get("next"), str)
+                else row
+                for row in rows
+            ]
+    else:
+        payload["next"] = _first_run_next(payload, already_probed=True)
     return payload
 
 
@@ -766,9 +1442,16 @@ class Tools:
              kind: Optional[str] = None) -> Dict[str, Any]:
         """Zero-key smoke: the MCP form of ``agentdescent demo --json`` (#903)."""
         try:
-            return demo_payload(algorithm, kind=kind, store=self.store)
+            payload = demo_payload(algorithm, kind=kind, store=self.store)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_demo_error(str(e))}
+        # #1307: the shared payload's next (and live-model refusal) name
+        # CLI verbs; hosts should call Path A tools instead.
+        # #1339: if the temp fixture is outside the write allowlist, name
+        # apply with `to` so the host is not sent to a refused call.
+        payload["next"] = _mcp_demo_next(
+            payload, write_dirs=self.surface_write_dirs)
+        return payload
 
     def doctor(self, home: Optional[str] = None) -> Dict[str, Any]:
         return doctor_report(home=home) if home is not None else doctor_report()
@@ -787,9 +1470,10 @@ class Tools:
                     extra = "; " + text.split("; ", 1)[1]
                 return {"error": f"unknown kind {kind!r}; choose from {list(KINDS)}{extra}"}
         payload: Dict[str, Any] = {
-            "algorithms": [a.describe() for a in algorithms.listing(kind)],
+            "algorithms": [_mcp_algorithm_card(a.describe())
+                           for a in algorithms.listing(kind)],
             "surface": "card",
-            "note": algorithms.CARDS_VS_PORTS_NOTE,
+            "note": _mcp_cards_note(algorithms.CARDS_VS_PORTS_NOTE),
         }
         errors = algorithms.external_errors()
         if errors:
@@ -803,7 +1487,7 @@ class Tools:
                 f"no Algorithm card applies to kind {kind!r}; omit algorithm for "
                 "the default recipe, or pick a card from list_algorithms without "
                 "a kind filter (each card lists its kinds). "
-                + algorithms.CARDS_VS_PORTS_NOTE)
+                + _mcp_cards_note(algorithms.CARDS_VS_PORTS_NOTE))
         return payload
 
     def rsi(self, archive: Optional[str] = None, slot: Optional[str] = None,
@@ -821,9 +1505,10 @@ class Tools:
         from . import algorithms
 
         try:
-            return algorithms.get(name, where="describe_algorithm").describe()
+            return _mcp_algorithm_card(
+                algorithms.get(name, where="describe_algorithm").describe())
         except algorithms.AlgorithmError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_algorithm_error_wording(str(e))}
 
     def algorithm_spec(self, name: str, path: str, cases: Optional[str] = None,
                        kind: Optional[str] = None,
@@ -870,7 +1555,7 @@ class Tools:
             try:
                 registered = algorithms.get(name, where="algorithm_spec").name
             except algorithms.AlgorithmError as e:
-                return {"ok": False, "error": str(e)}
+                return {"ok": False, "error": _mcp_algorithm_error_wording(str(e))}
             # The description promises no default spec inside a directory
             # target, and after #1108 the root is chosen from the allowlist:
             # when the target is that root, or contains it, the spec landed in
@@ -926,7 +1611,7 @@ class Tools:
                 model=model, base_url=base_url, key_env=key_env, params=clean,
                 out=out, rounds=rounds, workers=workers, usd_per_call=usd_per_call)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         result = _public(obj)
         if isinstance(result.get("error"), str):
             # The CLI hint names its positional; here the field is `cases`.
@@ -935,15 +1620,64 @@ class Tools:
                 "the `cases` path you passed").replace(
                 "pass a cases.jsonl as the third argument "
                 "(see `agentdescent algorithms run --help`)", "pass `cases`")
+            # #1317 / #1319: a failed plan / kind guess / placeholder
+            # refusal still names CLI verbs or attributes placeholders
+            # to `init`.
+            result["error"] = _mcp_gate_wording(result["error"])
+        warns = result.get("warnings")
+        if isinstance(warns, list):
+            # #1319: starter placeholder warnings say `--model` / `--base-url`.
+            # #1325: no-worker-CLI warnings say `agentdescent doctor` / `--agent`.
+            # #1329: missing-key warnings say `agentdescent doctor` / `--key-env`.
+            result["warnings"] = [
+                _mcp_gate_wording(w) if isinstance(w, str) else w
+                for w in warns
+            ]
+        notes = result.get("notes")
+        if isinstance(notes, list):
+            # #1325: auto-picked-worker notes say `--agent`; hosts have `agent`.
+            result["notes"] = [
+                _mcp_gate_wording(n) if isinstance(n, str) else n
+                for n in notes
+            ]
+        elif isinstance(notes, str):
+            result["notes"] = _mcp_gate_wording(notes)
         if isinstance(result.get("spec"), str):
             # The CLI's legacy `spec` (a path) would read as the dict for start.
             result.pop("spec")
+        # #1305: a failed plan inherits the CLI retry (`agentdescent plan
+        # … --probe`). Hosts need the plan tool, not a CLI verb.
+        # #1319: still-unfilled placeholders are fixed by re-calling this
+        # tool with `model` and `base_url`, not by editing the spec and
+        # planning.
+        if not result.get("ok", True):
+            nxt = result.get("next")
+            data_step = obj.get("_data_repair")
+            if isinstance(data_step, str) and data_step:
+                # #1382: the cases file is what needs fixing, not the spec.
+                result["next"] = _data_repair_next(
+                    data_step, placeholder=bool(
+                        _is_placeholder_refusal(result)
+                        or "re-run algorithms run with --model" in (nxt or "")))
+            elif _is_placeholder_refusal(result):
+                result["next"] = _placeholder_refusal_next()
+            elif isinstance(obj.get("_call_false_repair"), str) \
+                    and obj["_call_false_repair"]:
+                # A ref called as a factory that is the callable itself: the
+                # repair is `"call": false` in the written spec, in tool wording.
+                result["next"] = (
+                    obj["_call_false_repair"] + ", then call plan with the "
+                    "written spec and probe=true; if that refuses, follow its "
+                    "next and do not start")
+            elif isinstance(nxt, str) and nxt.startswith("agentdescent plan "):
+                result["next"] = _failed_plan_next()
         if result.get("ok", True) and obj.get("_stage") == "done":
             from .evolvespec import load_spec
 
             result["spec"] = load_spec(obj["spec_path"]).to_dict()
-            result["next"] = ("show the user this estimate; after their yes, call "
-                              "start with `spec`")
+            result["next"] = _first_run_next(
+                result,
+                lead="show the user this estimate; after their yes, ")
         return result
 
     def plan(self, spec: Dict[str, Any], usd_per_call: Optional[float] = None,
@@ -959,9 +1693,11 @@ class Tools:
             limit = _call_limit_payload(max_calls, max_usd, usd_per_call,
                                         spent=self._ticket_spent())
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            # #1323: compose refusals such as text_target_dir_message still
+            # name CLI `--kind`; rewrite here like start already does.
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         except runstore.RunStoreError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         if limit is not None:
             # What `start` would enforce, so the host can show the number the
             # user is agreeing to -- and the clamped one when a ceiling binds.
@@ -974,37 +1710,77 @@ class Tools:
             ticket = limit.get("ticket") or {}
             if ticket.get("remaining") == 0:
                 return self._ticket_refusal(ticket, limit)
-        if not probe or not payload.get("ok", True):
-            return payload
-        return _with_probe(payload, es)
+        if not payload.get("ok", True):
+            # #1317: shared hard-error text names CLI verbs (`agentdescent
+            # doctor`, `init` / `algorithms run --model`). Hosts should
+            # call Path A tools; rewrite here and leave cli.py for the CLI.
+            # #1333: compose notes / warnings (the #1251 demo repair among
+            # them) were still the CLI strings; rewrite those too.
+            return _mcp_text_fields(payload, "error", "warnings", "notes")
+        if not probe:
+            # #1296: a host that called plan directly still needs the
+            # preflight and the capped start the CLI plan next already names.
+            payload["next"] = _first_run_next(payload)
+            return _mcp_text_fields(payload, "warnings", "notes")
+        return _mcp_text_fields(_with_probe(payload, es), "warnings", "notes")
 
     def status(self, run_id: Optional[str] = None) -> Any:
         try:
             payload = status_payload(run_id, store=self.store)
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
         if run_id is not None:
-            return payload
+            # #1335: stored notes/error still name CLI demo --algorithm /
+            # agentdescent doctor; hosts should see Path A wording.
+            return _mcp_stored_run_wording(payload)
         # Wrapped, because a bare list serialises to *zero* content blocks when
         # it is empty: an agent asking "what is running?" on a fresh machine got
         # back nothing at all and could not tell that from a call that failed.
         # The CLI prints "no runs under <dir>"; this is the same sentence in the
         # shape a tool returns, and it names the store either way.
-        return {"store": runstore.store_path(self.store), "runs": payload}
+        return {"store": runstore.store_path(self.store),
+                "runs": [_mcp_stored_run_wording(row) for row in payload]}
 
     def show(self, run_id: str, diff: bool = True) -> Dict[str, Any]:
         try:
-            return show_payload(run_id, store=self.store, diff=diff)
+            payload = show_payload(run_id, store=self.store, diff=diff)
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_apply_wording(str(e))}
+        # #1315: the shared apply_plan / refusals name CLI flags
+        # (`--to FILE`, `agentdescent apply`). Hosts should use Path A
+        # fields; rewrite here and leave cli.py for the CLI.
+        # #1335: stored error / stop_detail may still name CLI doctor /
+        # demo flags; apply that wording pass too.
+        return _mcp_stored_run_wording(_mcp_apply_payload(payload))
 
     def diagnose(self, run_id: str) -> Dict[str, Any]:
         from .diagnose import diagnose_payload
 
         try:
-            return diagnose_payload(run_id, store=self.store).to_dict()
+            payload = diagnose_payload(run_id, store=self.store).to_dict()
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
+        # #1311: the shared payload's recommendations name CLI verbs
+        # (`agentdescent show` / `apply --dry-run` / `watch`). Hosts should
+        # call Path A tools; rewrite here and leave diagnose.py for the CLI.
+        recs = payload.get("recommendations")
+        if isinstance(recs, list):
+            payload["recommendations"] = _mcp_diagnose_recommendations(
+                recs, str(payload.get("run_id") or run_id),
+                target=self._run_apply_target(str(payload.get("run_id") or run_id)),
+                write_dirs=self.surface_write_dirs)
+        # #1335: summary / evidence still quote stored CLI error text.
+        return _mcp_stored_run_wording(payload)
+
+    def _run_apply_target(self, run_id: str) -> Optional[str]:
+        """The path a bare ``apply`` would write, or None if unknown."""
+        try:
+            resolved = resolve_run_id(run_id, store=self.store) or run_id
+            rd = runstore.get(resolved, store=self.store)
+            target = EvolveSpec.from_dict(rd.spec_dict()).target
+        except (runstore.RunStoreError, SpecError, OSError, ValueError, TypeError):
+            return None
+        return target if isinstance(target, str) and target.strip() else None
 
     # -- side effects -----------------------------------------------------------
 
@@ -1019,9 +1795,9 @@ class Tools:
             # return ok/started and then fail only in log.txt (#342).
             runstore.require_budget_pair(budget_usd, usd_per_call)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         except runstore.RunStoreError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         if os.environ.get(NESTED_ENV):
             # This server is running inside a worker of another run (the plugin
             # that hosts it is being evolved). The transcript should still show
@@ -1039,7 +1815,7 @@ class Tools:
             # After the nested stub above so #346 stays fail-closed for real starts.
             require_cli_on_path(es)
         except SpecError as e:
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _mcp_gate_wording(str(e))}
         # Same seed+one-round budget warning plan emits (#764); hosts that skip
         # plan still hear that budget_usd only binds between rounds.
         budget_warn = budget_round_overshoot_warning(
@@ -1071,9 +1847,10 @@ class Tools:
                 st = runstore.launch(rd, budget_usd=budget_usd,
                                      usd_per_call=usd_per_call,
                                      max_calls=applied, max_usd=max_usd,
-                                     env=self._ticket_env(limit, max_calls))
+                                     env=self._ticket_env(limit, max_calls),
+                                     user_max_calls=max_calls)
             except runstore.RunStoreError as e:
-                return {"ok": False, "error": str(e), "run_id": rd.run_id,
+                return {"ok": False, "error": _mcp_gate_wording(str(e)), "run_id": rd.run_id,
                         "dir": rd.path}
             self._ticket_reserve(rd.run_id, applied)
         out = {"ok": True, "run_id": rd.run_id, "state": st.state, "pid": st.pid,
@@ -1090,7 +1867,8 @@ class Tools:
                 **({"call_limit": limit} if limit is not None else {})}
         if budget_warn:
             out["warnings"] = [budget_warn]
-        return out
+        # #1333: compose notes still name CLI demo --algorithm / --dir.
+        return _mcp_text_fields(out, "notes", "warnings")
 
     def apply(self, run_id: Optional[str] = None, to: Optional[str] = None,
               dry_run: bool = False, backup: bool = True, *,
@@ -1114,20 +1892,22 @@ class Tools:
                 existing = payload.get("notes")
                 payload["notes"] = (
                     list(existing) + notes if isinstance(existing, list) else notes)
-            return payload
+            # #1315: shared refusals and notes name CLI flags / verbs.
+            return _mcp_apply_payload(payload)
         except (runstore.RunStoreError, OSError, ValueError) as e:
-            return {"error": str(e)}
+            return {"error": _mcp_apply_wording(str(e))}
 
     def cancel(self, run_id: str) -> Dict[str, Any]:
         try:
             run_id = resolve_run_id(run_id, store=self.store) or run_id
             return runstore.cancel(run_id, store=self.store).to_dict()
         except runstore.RunStoreError as e:
-            return {"error": str(e)}
+            return {"error": _mcp_empty_store_wording(str(e))}
 
     def resume(self, run_id: str, budget_usd: Optional[float] = None,
                usd_per_call: Optional[float] = None,
-               force: bool = False) -> Dict[str, Any]:
+               force: bool = False,
+               max_calls: Optional[int] = None) -> Dict[str, Any]:
         try:
             # A resumed run gets the *current* bridge: the session that started
             # it is likely gone, and its address with it.
@@ -1176,14 +1956,24 @@ class Tools:
                     return refused
                 prior = int(before.calls) + int(before.pending_calls)
                 limit, applied, refused = self._ticket_open(
-                    None, None, usd_per_call, prior_calls=prior,
+                    max_calls, None, usd_per_call, prior_calls=prior,
                     registered=run_id in self._ticket_runs, run_id=run_id)
                 if refused is not None:
                     return refused
+                # A Ticket chose `applied` only when the operator ceiling is
+                # what binds it (`source`); then it stays the child's cap, as
+                # before (#1375). Otherwise `applied` is this call's own
+                # `max_calls` (possibly `prior + max_calls` for a registered
+                # run), and the caller's total is what the child enforces.
+                ticket_applied = (applied is not None and limit is not None
+                                  and limit.get("source")
+                                  == runstore.OPERATOR_MAX_CALLS_ENV)
                 st = runstore.resume(
                     run_id, store=self.store, budget_usd=budget_usd,
                     usd_per_call=usd_per_call, max_calls=applied,
-                    env=self._ticket_env(limit, None))
+                    env=self._ticket_env(limit, max_calls),
+                    caller_max_calls=max_calls,
+                    ticket_applied=ticket_applied)
                 # `applied` already carries the ledger when it is bounded; with
                 # no ceiling the ledger is all this run holds.
                 self._ticket_reserve(run_id, applied,
@@ -1193,7 +1983,7 @@ class Tools:
                 out["call_limit"] = limit
             return out
         except (runstore.RunStoreError, SpecError) as e:
-            return {"error": str(e)}
+            return {"error": _mcp_gate_wording(str(e))}
 
     # -- resources --------------------------------------------------------------
 
@@ -1661,7 +2451,7 @@ def build_server(store: Optional[str] = None, *, name: str = "agentdescent",
         "registered on this server."
         if advanced else
         " Advanced tools (audit_*, release, platform, experience, …) are hidden; "
-        "restart with --advanced or AGENTDESCENT_MCP_ADVANCED=1 to expose them."
+        "set AGENTDESCENT_MCP_ADVANCED=1 on the server to expose them."
     )
     server = server_cls(name, **extra, instructions=(
         "AgentDescent evolves skills, agent definitions, prompts, code and host plugins "
@@ -1824,14 +2614,16 @@ def build_server(store: Optional[str] = None, *, name: str = "agentdescent",
 
     async def resume(run_id: str, ctx, budget_usd: Optional[float] = None,
                      usd_per_call: Optional[float] = None,
-                     force: bool = False) -> Dict[str, Any]:
+                     force: bool = False,
+                     max_calls: Optional[int] = None) -> Dict[str, Any]:
         import asyncio
 
         import anyio.to_thread
 
         attach_bridge(ctx, asyncio.get_running_loop())
         return await anyio.to_thread.run_sync(
-            lambda: t.resume(run_id, budget_usd, usd_per_call, force))
+            lambda: t.resume(run_id, budget_usd, usd_per_call, force,
+                             max_calls))
 
     resume.__annotations__["ctx"] = context_cls
     maybe_tool("resume")(resume)

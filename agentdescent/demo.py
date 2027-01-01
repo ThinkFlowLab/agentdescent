@@ -91,10 +91,12 @@ _TEXT_SEED = "COLUMN: id\n"
 #: to learn which column to total and which scale to apply.
 _AGENT_SRC = (
     "import csv,os,re,sys;"
-    f"p=os.path.join('.claude','skills','{DEMO_SKILL}','references','rules.md');"
-    "t=open(p).read() if os.path.exists(p) else '';"
-    "m=re.search(r'COLUMN:\\s*(\\w+)',t);"
-    "col=m.group(1) if m else 'id';"
+    f"d=os.path.join('.claude','skills','{DEMO_SKILL}','references');"
+    "fs=sorted(os.listdir(d)) if os.path.isdir(d) else [];"
+    "learned=[f for f in fs if f.endswith('.md') and f!='rules.md'];"
+    "rd=lambda fs:''.join(open(os.path.join(d,f)).read()+'\\n' for f in fs if f.endswith('.md'));"
+    "m=re.findall(r'COLUMN:\\s*(\\w+)',rd(learned)) or re.findall(r'COLUMN:\\s*(\\w+)',rd(fs));"
+    "col=m[-1] if m else 'id';"
     "rows=list(csv.DictReader(open('data.csv')));"
     "print(sum(int(r[col]) for r in rows) if rows and col in rows[0] else 'unknown')"
 )
@@ -695,4 +697,17 @@ def learned_summary(state: Dict[str, Any], *, kind: str) -> str:
         for name, rules in (changed if parts or changed else seeds):
             parts.append(f"{name}/rules.md -> {rules!r}")
         return "; ".join(parts)
-    return f"rules.md -> {state.get('references/rules.md', '').strip()!r}"
+    rules = state.get("references/rules.md", "")
+    rules = rules.strip() if isinstance(rules, str) else ""
+    # #1396: on skill_dir, evoskill leaves the seeded references/rules.md alone
+    # and adds references/<slug>.md. Name those files by their bullets, as the
+    # skill_library branch names a new SKILL.md, and list the seed only when
+    # the run changed it (or when nothing else was learned).
+    parts = []
+    for path in sorted(p for p in state if isinstance(p, str)
+                       and p.startswith("references/") and p.endswith(".md")
+                       and p.count("/") == 1 and p != "references/rules.md"):
+        parts.append(f"{path} (new) -> {_skill_bullets(state[path])}")
+    if not parts or rules != _RULES_MD.strip():
+        parts.append(f"rules.md -> {rules!r}")
+    return "; ".join(parts)

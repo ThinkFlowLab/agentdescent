@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agentdescent import cli
-from agentdescent.mcp import TOOL_DESCRIPTIONS, Tools
+from agentdescent.mcp import TOOL_DESCRIPTIONS, Tools, _mcp_gate_wording
 
 @pytest.fixture(autouse=True)
 def _write_allowlist(tmp_path, monkeypatch):
@@ -41,9 +41,18 @@ def test_builds_plans_and_returns_a_startable_spec(tmp_path):
     assert spec["algorithm"] == {"name": "gepa", "params": {"seed": 3}}
     assert spec["target"] == str(prompt) and spec["data"]["path"] == str(cases)
     assert "start" in r["next"]
+    bound = r["estimate"]["agent_calls_upper_bound"]
+    assert bound > 0
+    assert "probe=true" in r["next"]
+    assert f"max_calls={bound}" in r["next"]
+    assert "do not start" in r["next"]
+    assert r["next"].startswith("show the user this estimate; after their yes, ")
     assert not any(k.startswith("_") for k in r)
     # The returned dict plans the same way through the MCP plan tool.
-    assert Tools(None).plan(spec)["ok"] is True
+    planned = Tools(None).plan(spec)
+    assert planned["ok"] is True
+    assert "probe=true" in planned["next"]
+    assert f"max_calls={bound}" in planned["next"]
 
 
 def test_relative_paths_are_absolutised_and_default_out_is_beside_target(
@@ -77,8 +86,10 @@ def test_refusals_match_the_cli_and_write_nothing(tmp_path):
         "gepa", str(prompt), str(cases), params={"bogus": 1})["error"]
     assert "params must be an object" in t.algorithm_spec(
         "gepa", str(prompt), str(cases), params=[1])["error"]
-    assert "--kind must be one of" in t.algorithm_spec(
+    kind_err = t.algorithm_spec(
         "gepa", str(prompt), str(cases), kind="nope")["error"]
+    assert "kind must be one of" in kind_err
+    assert "--kind" not in kind_err
     assert not list(tmp_path.glob("agentdescent.*.spec.json"))
 
 
@@ -90,9 +101,51 @@ def test_missing_cases_names_the_field_not_a_positional(tmp_path):
     assert "third argument" not in r["error"] and "`cases`" in r["error"]
     assert "spec" not in r       # no path string masquerading as the spec dict
     assert r["spec_path"].endswith("agentdescent.gepa.spec.json")
+    # #1305: the failed path names the MCP plan retry, not a CLI verb.
+    # #1382: and the cases file as the repair, not the spec.
+    assert r["next"] == (
+        f"create {tmp_path / 'nope.jsonl'} (one JSON object per line with "
+        "prompt/gold keys, at least 4 lines), then call plan with the written "
+        "spec and probe=true; if that refuses, follow its next and do not start")
+    assert "fix the written spec" not in r["next"]
+    assert "agentdescent plan" not in r["next"]
+    assert "evolve" not in r["next"]
+    assert "call start" not in r["next"]
+
+
+def test_failed_plan_next_is_mcp_plan_probe_not_cli(tmp_path):
+    """#1305: a plan refusal (too few cases) also rewrites the CLI retry."""
+    prompt, cases = _prompt_and_cases(tmp_path, n=1)
+    r = Tools(None).algorithm_spec("gepa", str(prompt), str(cases), **_FLAGS)
+    assert r["ok"] is False and "at least 4 tasks" in r["error"], r
+    assert r["spec_path"].endswith("agentdescent.gepa.spec.json")
+    # #1382: too few cases is a cases-file repair, not a spec edit.
+    assert r["next"] == (
+        f"add cases to {cases} until it has at least 4, then call plan with "
+        "the written spec and probe=true; if that refuses, follow its next "
+        "and do not start")
+    assert "fix the written spec" not in r["next"]
+    assert "agentdescent plan" not in r["next"]
+    assert "evolve" not in r["next"]
+    assert "call start" not in r["next"]
+
+
+def test_missing_cases_with_placeholders_names_both_repairs(tmp_path, monkeypatch):
+    """#1382: a missing cases file is named even when model/URL are unfilled."""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    prompt, _ = _prompt_and_cases(tmp_path)
+    missing = tmp_path / "nope.jsonl"
+    r = Tools(None).algorithm_spec("gepa", str(prompt), str(missing))
+    assert r["ok"] is False, r
+    if "placeholder" not in json.dumps(r):
+        pytest.skip("no placeholder starter on this machine's provider keys")
+    assert r["next"].startswith(f"create {missing} ("), r["next"]
+    assert "re-call algorithm_spec with `model` and `base_url`" in r["next"]
+    assert "agentdescent plan" not in r["next"]
 
 
 def test_same_object_as_algorithms_run_json(tmp_path, capsys):
+    """Shared plan payload matches; MCP missing-key warnings use Path A (#1329)."""
     prompt, cases = _prompt_and_cases(tmp_path)
     out = tmp_path / "cli.spec.json"
     assert cli.main(["--json", "algorithms", "run", "gepa", str(prompt), str(cases),
@@ -101,8 +154,32 @@ def test_same_object_as_algorithms_run_json(tmp_path, capsys):
     from_cli = json.loads(capsys.readouterr().out)
     r = Tools(None).algorithm_spec("gepa", str(prompt), str(cases),
                                    out=str(tmp_path / "mcp.spec.json"), **_FLAGS)
-    for key in ("ok", "tasks", "algorithm", "estimate", "warnings", "notes"):
+    for key in ("ok", "tasks", "algorithm", "estimate"):
         assert r[key] == from_cli[key], key
+    # #1329: MCP rewrites missing-key warnings (and any notes) through
+    # `_mcp_gate_wording` to Path A (`doctor`, `key_env`). CLI
+    # `algorithms run --json` still names `agentdescent doctor` /
+    # `--key-env NAME`.
+    for key in ("warnings", "notes"):
+        raw = from_cli[key]
+        if isinstance(raw, list):
+            assert r[key] == [
+                _mcp_gate_wording(item) if isinstance(item, str) else item
+                for item in raw
+            ], key
+        elif isinstance(raw, str):
+            assert r[key] == _mcp_gate_wording(raw), key
+        else:
+            assert r[key] == raw, key
+    cli_warns = " ".join(w for w in from_cli["warnings"] if isinstance(w, str))
+    mcp_warns = " ".join(w for w in r["warnings"] if isinstance(w, str))
+    if "pass `--key-env NAME`" in cli_warns:
+        assert "`agentdescent doctor`" in cli_warns
+        assert "re-call algorithm_spec with `key_env`" not in cli_warns
+        assert "call `doctor` for the ones it knows" in mcp_warns
+        assert "re-call algorithm_spec with `key_env`" in mcp_warns
+        assert "--key-env" not in mcp_warns
+        assert "agentdescent doctor" not in mcp_warns
 
 
 def test_description_is_written_for_the_model():
@@ -111,6 +188,8 @@ def test_description_is_written_for_the_model():
     # #1228: the tool itself still only builds + plans; the description must
     # require a follow-up probe and a capped start, not a bare start.
     assert "probe=true" in text and "max_calls" in text
+    # #1305: a failed plan's next is the plan tool, not a CLI command.
+    assert "not a CLI `plan` command" in text
 
 
 def test_params_object_is_passed_through_not_re_split(tmp_path):
@@ -134,3 +213,31 @@ def test_params_object_is_passed_through_not_re_split(tmp_path):
     r = t.algorithm_spec("gepa", str(prompt), str(cases),
                          params={" seed ": 4}, rounds=1, workers=1, **_FLAGS)
     assert r["ok"] is True and r["spec"]["algorithm"]["params"] == {"seed": 4}, r
+
+
+
+def test_algorithm_spec_includes_plan_notes(tmp_path):
+    """MCP algorithm_spec keeps plan notes, same as algorithms run --json (#1368)."""
+    prompt, cases = _prompt_and_cases(tmp_path)
+    r = Tools(None).algorithm_spec(
+        "skillopt", str(prompt), str(cases),
+        out=str(tmp_path / "skillopt.spec.json"), **_FLAGS)
+    assert r["ok"] is True, r
+    assert any("algorithm skillopt: a strict full-held-out gate" in n
+               for n in r["notes"])
+    assert not any(k.startswith("_") for k in r)
+
+
+def test_call_false_refusal_next_names_the_edit_in_tool_wording(tmp_path):
+    prompt, cases = _prompt_and_cases(tmp_path)
+    r = Tools(None).algorithm_spec(
+        "gepa", str(prompt), str(cases),
+        agent="agentdescent.demo:offline_text_agent")
+    assert r["ok"] is False and "set call=False" in r["error"], r
+    out = r["spec_path"]
+    assert r["next"] == (
+        f'set "call": false on "agent" in {out} '
+        f'({{"agent": {{"ref": "agentdescent.demo:offline_text_agent", '
+        f'"call": false}}}}), then call plan with the written spec and '
+        "probe=true; if that refuses, follow its next and do not start")
+    assert "agentdescent plan" not in r["next"]

@@ -21,7 +21,7 @@ installing, the offline demo and the Python 3.9 caveat; this section is the
 reference for what each host gets.
 
 ```bash
-pip install "agentdescent[mcp]>=0.11.0"   # the MCP server needs this extra (and Python >= 3.10)
+pip install "agentdescent[mcp]>=0.13.0"   # the MCP server needs this extra (and Python >= 3.10)
 agentdescent install dsh                 # or: claude-code, codex, opencode, grok-bot
 ```
 
@@ -361,6 +361,14 @@ For `kind: skill_library`, install the evolved tree into a host skills root with
 | `opencode` | `opencode` / `open-code` | `~/.config/opencode/skill` (`$XDG_CONFIG_HOME/opencode/skill`) | singular `skill/` directory |
 | `dsh` | `dsh` / `deepseek-harness` | `~/.dsh/skills` (`$DSH_HOME/skills`) | same write/backup semantics as `--to`, no prune |
 | `grok-bot` | `grok-bot` / `grok` | refuses writes (exit 2) | prints `ask Grok Bot to save ... as a user skill` and paths; `$AGENTDESCENT_GROK_BOT_SKILLS` is read-only |
+
+For `kind: skill_dir`, whose tree keys are relative to the skill directory, `--install-to` (a host name or a path) writes into `<skills root>/<skill>/`, where `<skill>` is the target directory's name; `--to <dir>` still writes the skill's contents straight into `<dir>` (#1406).
+
+For `kind: skill_library`, `--install-to` leaves out a top-level `spec.json` that is the run's own spec (as `demo --kind skill_library --dir D` keeps at `D/spec.json`), so the host skills root receives only skill folders; plain `apply <run_id>` back to the target and `--to <dir>` still see the whole tree (#1405).
+
+Both rules also apply to `apply --from <dir> --install-to <host-or-skills-root>` (and MCP `apply(from=..., install_to=...)`), which is how a `campaign` result is installed; a `skill_library` directory is also installed without a top-level `cases.jsonl`. `--from <dir> --to <dir>` copies the directory as it is (#1409).
+
+`--install-to` is for skill trees: a run that evolved a single text artifact (`kind: text`), and a text file given to `apply --from <file>`, are refused with `--install-to <host-or-skills-root>` (and MCP `apply(install_to=...)`), whether or not the skills root exists yet, because the text would otherwise be written as a file at the skills root path. Write a text artifact with `--to FILE` (#1411). A `kind: plugin` run is refused the same way: its tree is a whole host bundle (`config.toml`, `prompts/`, `skills/`), not a skill, so it would land inside the skills root as it is. Write it back with plain `apply <run_id>`, or to another bundle directory with `--to <plugin dir>` (#1429).
 
 If a local path with the same name exists in the working directory (for example `./codex`), path semantics win with a note on `stderr` — pass `./codex` to force a cwd path unconditionally. The staging directory printed for `grok-bot` is only a suggestion; any `--to` directory works. MCP `apply(install_to=..., home=...)` resolves identically.
 
@@ -746,6 +754,12 @@ a Claude Code plugin directory, a Codex skills-plus-config bundle — is one lev
 up from a skill, and `kind: plugin` evolves it. The AgentDescent plugins this
 page installs are themselves valid targets.
 
+A spec loads a tree file up to the run's `agg_config.trust_region_chars`
+(32,000 by default), so the shipped `SKILL.md` (over the library default of
+28,000 bytes per file) plans as a `kind: plugin` or `kind: skill_dir` target.
+A file over that cap is refused with a message naming
+`agg_config.trust_region_chars` (#1413).
+
 ```json
 {"kind": "plugin", "host": "claude_code", "target": "./my-plugin",
  "data": {"path": "eval/plugin-cases.jsonl"}, "score": "contains",
@@ -791,7 +805,7 @@ validate gate, then runs the host CLI on the task:
 
 | `claude_code` | `claude -p --plugin-dir <plugin> --strict-mcp-config` | `claude plugin validate <plugin>` | the same command |
 | `codex` | skills copied to `.agents/skills/`, `config.toml` to `.codex/` | the TOML parses | `codex exec --sandbox workspace-write --skip-git-repo-check "<task>"` |
-| `opencode` | skills copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
+| `opencode` | skills from `skills/` and from `skill/` (the layout `install opencode` writes) copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
 
 A failing gate scores 0 in-band and its text is what the reflector reads, so
 "the plugin no longer registers its tool" is a learning signal, not a crashed

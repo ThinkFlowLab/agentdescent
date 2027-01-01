@@ -18,6 +18,7 @@ The verdicts are deliberately few and ordered so the strongest evidence wins:
 | `partial-improvement` | candidates committed and held-out reward rose above the seed's, still below target | more rounds/workers |
 | `running` | the run has not finished | `agentdescent watch <run_id>`, then diagnose again |
 | `cancelled` | the run was cancelled | `agentdescent resume <run_id>` if the answer is still wanted |
+| `budget-stop` | the run stopped on its `max_calls` / `max_usd` cap before reaching the target | `agentdescent resume <run_id> --max-calls <N>` with a higher total cap (a bare `resume` keeps the spent cap); for a `max_usd` cap, raise `evolve.max_usd` and start a new run |
 | `run-failed` | the run reported an error | `log.txt` / `status.json`; include `propose_error` when present |
 | `reflector-error` | reflector calls failed and nothing committed | model/endpoint/key (`doctor`) |
 | `scoring-mismatch` | untruncated samples' output equals gold but reward is low | inspect the scorer |

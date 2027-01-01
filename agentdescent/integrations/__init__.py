@@ -293,7 +293,8 @@ def _dsh_env_expression() -> str:
             "}).filter(([, v]) => v != null))'")
 
 
-def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
+def dsh_patch_block(launcher: Optional[List[str]] = None,
+                    hooks_path: Optional[str] = None) -> str:
     """The two ``cordis.patch.yml`` rows: the MCP server and the hooks bridge.
 
     Wrapped in ``- insert:`` because a dsh patch file **overrides existing rows
@@ -318,8 +319,16 @@ def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
     the offending object as ``"env":{}``, because JSON.stringify drops the
     undefined values that are the actual problem.) Reproduced and fixed against
     dsh 0.1.2-rc.1 with no provider keys in the environment.
+
+    ``hooks_path`` is the ``hooks.json`` this install wrote. The hooks bridge
+    opens ``configPath`` with a plain ``readFileSync``, which does not expand
+    ``~``, so the row carries the absolute path (#1388). When omitted, the
+    default dsh root is used (``$DSH_HOME`` or ``~/.dsh``), made absolute.
     """
     launcher = launcher or [MCP_COMMAND]
+    if hooks_path is None:
+        hooks_path = os.path.abspath(os.path.join(_dsh_root(os.path.expanduser("~"), True),
+                                                 "skills", "agentdescent", "hooks.json"))
     env = "          " + _dsh_env_expression()
     return (
         "# `insert` adds rows; a bare row would be read as an override by id.\n"
@@ -338,7 +347,7 @@ def dsh_patch_block(launcher: Optional[List[str]] = None) -> str:
         "    - id: hooks-agentdescent\n"
         "      name: '@deepseek-ai/dsh-hooks-claude-code'\n"
         "      config:\n"
-        "        configPath: ~/.dsh/skills/agentdescent/hooks.json\n"
+        f"        configPath: {json.dumps(hooks_path, ensure_ascii=False)}\n"
     )
 
 
@@ -348,7 +357,9 @@ def install_dsh(home: str, w: _Writer) -> None:
     w.write(os.path.join(skill_dir, "SKILL.md"), skill_text())
     w.write(os.path.join(skill_dir, "hooks.json"), hooks_text(w.launcher))
     w.sync_block(os.path.join(dsh_home, "cordis.patch.yml"),
-                 DSH_BLOCK_START, DSH_BLOCK_END, dsh_patch_block(w.launcher),
+                 DSH_BLOCK_START, DSH_BLOCK_END,
+                 dsh_patch_block(w.launcher,
+                                 os.path.abspath(os.path.join(skill_dir, "hooks.json"))),
                  what="mcp-client + hooks entries")
     w.note(f"forwarded into the MCP server env (dsh scrubs the rest): "
            f"{', '.join(FORWARDED_ENV)}")
@@ -402,64 +413,66 @@ argument-hint: <path> [cases.jsonl]
 
 Use the agentdescent skill. The target is `$ARGUMENTS` (a path, optionally
 followed by a cases file). Run `doctor`, build the spec, then `plan` it with
-`--probe` / `probe=true`. If the probe refuses, give me its `next` and do not
+`probe=true`. If the probe refuses, give me its `next` and do not
 `start`. Show me the spec and the estimate, and wait for my yes before
-`start` / `evolve` with `max_calls` (and `max_usd` beside `usd_per_call` when
+`start` with `max_calls` (and `max_usd` beside `usd_per_call` when
 a price is known), starting at the plan's `agent_calls_upper_bound` (or
 smaller for a trial).
 
-If I named a method that is in `agentdescent algorithms list` (for example RRSI
-or archive_selection), set `algorithm` in the spec (or pass `--algorithm` to
-`init`) with its parameters and show me the resolved card and cost in the plan;
-if I did not, use the kind's default recipe.
+If I named a method that `list_algorithms` lists (for example RRSI
+or archive_selection), set `algorithm` in the spec with its parameters and
+show me the resolved card and cost in the plan; if I did not, use the kind's
+default recipe. Without MCP: `plan <spec> --probe`, then `evolve --max-calls N`
+after yes, and pass `--algorithm` to `init` when I named a method.
 """
 
 ALGORITHMS_COMMAND = """---
-description: List, show, or run a named AgentDescent Algorithm card (same as algorithms list/show)
+description: List, show, or run a named AgentDescent Algorithm card
 argument-hint: "[list [--kind K] | show <name> | run <name> <path> [cases.jsonl] [--param k=v...]]"
 ---
 
-Use the agentdescent skill / MCP tools. `$ARGUMENTS` chooses the verb; the data
-is the same as `agentdescent algorithms list` / `show` and the MCP tools
-`list_algorithms` / `describe_algorithm`. Never invent a name.
+Use the agentdescent skill / MCP tools. `$ARGUMENTS` chooses the verb. Call
+`list_algorithms` / `describe_algorithm` / `algorithm_spec`. Never invent a
+name.
 
 These are Algorithm **cards** (wheel mechanism slices, `surface=card`). A
 same-name `examples/<algo>/` research port is a separate source-only script and
 may use a different propose/strategy path — never claim paper/benchmark
-fidelity for a card. Prefer `list --kind <artifact kind>` so ineligible cards
-are not offered.
+fidelity for a card. Prefer `list_algorithms` with the artifact's `kind` so
+ineligible cards are not offered.
 
 Parse `$ARGUMENTS` (trim; empty means `list`):
 
 - **`list`** [optional `--kind K`]: call `list_algorithms` with the artifact's
-  kind when known (or `agentdescent algorithms list [--kind K] [--json]`). Show
-  each name, summary, kinds, fidelity, and `surface=card`. Filter by kind so
-  hosts are not offered cards that cannot run on that artifact.
-- **`show <name>`**: call `describe_algorithm` (or
-  `agentdescent algorithms show <name>`). Show the full card (params, defaults,
-  extra cost, `research_port` / `fidelity_note` when a same-name examples/ port
-  exists). Stop here unless they ask to run it.
+  kind when known. Show each name, summary, kinds, fidelity, and
+  `surface=card`. Filter by kind so hosts are not offered cards that cannot
+  run on that artifact.
+- **`show <name>`**: call `describe_algorithm`. Show the full card (params,
+  defaults, extra cost, `research_port` / `fidelity_note` when a same-name
+  examples/ port exists). Stop here unless they ask to run it.
 - **`run <name> <path>`** [optional `cases.jsonl`] [optional `--param k=v`]:
   call `algorithm_spec` with the name, the absolute path, the absolute cases
-  file and only the params they gave (validate with `describe_algorithm` /
-  `show` first); it writes and plans the spec and returns `spec`. Run `doctor`
-  first, then `plan` that `spec` with `--probe` / `probe=true`. If the probe
-  refuses, give me its `next` and do not `start`. Show the resolved algorithm
-  card (including fidelity / surface) and estimate, and wait for my yes
-  before `start` with that `spec` and `max_calls` (and `max_usd` beside
-  `usd_per_call` when a price is known), starting at the plan's
-  `agent_calls_upper_bound` (or smaller for a trial). Same
-  apply/cancel/resume rules as `/evolve`. Without MCP: `agentdescent algorithms
-  run <name> <path> [cases.jsonl] [--param k=v...] [--rounds N] [--workers N]`
-  (init + plan), then `plan <spec> --probe` and `evolve --max-calls N` after
-  yes. For a quick trial pass `--rounds 1 --workers 1`.
+  file, the `model` and `base_url` they gave (and `key_env` when several keys
+  are set — never guess them), and only the params they gave (validate with
+  `describe_algorithm` first); it writes and plans the spec and
+  returns `spec`. Run `doctor` first, then `plan` that `spec` with
+  `probe=true`. If the probe refuses, give me its `next` and do not `start`.
+  Show the resolved algorithm card (including fidelity / surface) and
+  estimate, and wait for my yes before `start` with that `spec` and
+  `max_calls` (and `max_usd` beside `usd_per_call` when a price is known),
+  starting at the plan's `agent_calls_upper_bound` (or smaller for a trial).
+  Same apply/cancel/resume rules as `/evolve`. Without MCP: `agentdescent
+  algorithms run <name> <path> [cases.jsonl] --model <model> [--base-url
+  <url>] [--param k=v...] [--rounds N] [--workers N]` (init + plan), then
+  `plan <spec> --probe` and `evolve --max-calls N` after yes. For a quick
+  trial pass `--rounds 1 --workers 1`.
 
 If they only named a method with no path, `show` it and ask whether to `run`.
+Without MCP: `agentdescent algorithms list [--kind K] [--json]`,
+`agentdescent algorithms show <name>`, and the `algorithms run` recipe
+in the run branch.
 """
 
-# OpenCode discovers legacy singular ``command/`` next to ``skill/`` (plural
-# ``commands/`` also works; install matches the sibling dirs this package uses).
-# Nested ``agentdescent/evolve.md`` → ``/agentdescent/evolve``.
 OPENCODE_EVOLVE_REL = ("command", "agentdescent", "evolve.md")
 OPENCODE_ALGORITHMS_REL = ("command", "agentdescent", "algorithms.md")
 # Codex custom prompts → ``/prompts:evolve`` (same markdown as Claude/OpenCode).
@@ -606,8 +619,93 @@ def _add_env_vars_in_place(path: str, w: "_Writer") -> bool:
     return True
 
 
+_TOP_LEVEL_MCP_SERVERS_RE = re.compile(
+    r"""^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*=""")
+
+
+def _parse_toml(text: str) -> Tuple[Optional[Dict[str, object]], Optional[str]]:
+    """Parse TOML text into ``(data, None)`` or ``(None, error)``.
+
+    Uses stdlib ``tomllib`` on Python 3.11+ (or ``tomli`` if installed on
+    3.9-3.10). Returns ``(None, None)`` when neither parser is available so
+    callers can fall back to targeted structural checks (#1450).
+    """
+    toml_mod = None
+    try:
+        import tomllib as toml_mod  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import tomli as toml_mod  # type: ignore[import-not-found]
+        except ImportError:
+            return None, None
+    try:
+        data = toml_mod.loads(text)
+    except Exception as exc:  # noqa: BLE001 - TOMLDecodeError
+        return None, str(exc)
+    return (data if isinstance(data, dict) else {}), None
+
+
+def _codex_toml_conflict_error(text: str, *, adding_block: bool = False) -> Optional[str]:
+    """Structural fallback for Python 3.9-3.10 without ``tomli`` (#1450).
+
+    Detects a top-level ``mcp_servers = ...`` assignment (such as an inline
+    table ``mcp_servers = { ... }``) that cannot be extended with a
+    ``[mcp_servers.agentdescent]`` section.
+    """
+    has_top_level_assign = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            break
+        if _TOP_LEVEL_MCP_SERVERS_RE.match(line):
+            has_top_level_assign = True
+            break
+    if not has_top_level_assign:
+        return None
+    if adding_block or re.search(r"^\s*\[mcp_servers\.agentdescent\]", text, re.M):
+        return "cannot extend inline/non-table mcp_servers with [mcp_servers.agentdescent]"
+    return None
+
+
 def install_codex(home: str, w: _Writer) -> None:
     codex_home = _codex_root(home, w.honour_env)
+    cfg_path = os.path.join(codex_home, "config.toml")
+    current_cfg = _read(cfg_path)
+    already_configured = False
+    if current_cfg is not None:
+        data, err = _parse_toml(current_cfg)
+        if err is not None:
+            w.note(f"FAILED: {cfg_path} is not valid TOML ({err}); "
+                   "fix it before running `agentdescent install codex`")
+            return
+        if data is not None:
+            servers = data.get("mcp_servers")
+            if isinstance(servers, dict) and "agentdescent" in servers:
+                already_configured = True
+            else:
+                sep = "" if (not current_cfg or current_cfg.endswith("\n")) else "\n"
+                candidate = current_cfg + sep + codex_config_block(w.launcher)
+                _, cand_err = _parse_toml(candidate)
+                if cand_err is not None:
+                    w.note(
+                        f"FAILED: appending [mcp_servers.agentdescent] to {cfg_path} "
+                        f"would produce invalid TOML ({cand_err}); convert any inline "
+                        "`mcp_servers = { ... }` table to `[mcp_servers.<name>]` "
+                        "sections and re-run `agentdescent install codex`")
+                    return
+        else:
+            fallback_err = _codex_toml_conflict_error(
+                current_cfg,
+                adding_block="[mcp_servers.agentdescent]" not in current_cfg)
+            if fallback_err is not None:
+                w.note(
+                    f"FAILED: appending [mcp_servers.agentdescent] to {cfg_path} "
+                    f"would produce invalid TOML ({fallback_err}); convert any inline "
+                    "`mcp_servers = { ... }` table to `[mcp_servers.<name>]` "
+                    "sections and re-run `agentdescent install codex`")
+                return
     w.write(os.path.join(codex_home, "skills", "agentdescent", "SKILL.md"), skill_text())
     # Same body as Claude's ``/agentdescent:evolve``; Codex loads it as
     # ``/prompts:evolve`` from ``~/.codex/prompts/`` (custom prompts are the
@@ -615,8 +713,9 @@ def install_codex(home: str, w: _Writer) -> None:
     # is the other route — see the note below).
     w.write(os.path.join(codex_home, *CODEX_EVOLVE_REL), EVOLVE_COMMAND)
     w.write(os.path.join(codex_home, *CODEX_ALGORITHMS_REL), ALGORITHMS_COMMAND)
-    cfg_path = os.path.join(codex_home, "config.toml")
-    if not _add_env_vars_in_place(cfg_path, w):
+    if already_configured and "[mcp_servers.agentdescent]" not in (current_cfg or ""):
+        w.lines.append(f"kept {cfg_path} (mcp_servers entry already present)")
+    elif not _add_env_vars_in_place(cfg_path, w):
         w.append_unless(cfg_path, "[mcp_servers.agentdescent]",
                         codex_config_block(w.launcher), what="mcp_servers entry",
                         previous=_stock_codex_block)
@@ -1031,7 +1130,7 @@ and it cannot drift from the package -- and its `cordis.patch.yml` adds the
 `__start`, `__status`, `__show`, `__apply`, `__list_algorithms`,
 `__describe_algorithm` and the rest. Named methods match
 `agentdescent algorithms list` / `show` / `run` (dsh has no slash surface; use
-the skill, those tools, or `agentdescent algorithms run NAME PATH`).
+the skill, those tools, or `agentdescent algorithms run NAME PATH --model <model> [--base-url <url>]`).
 
 Check it composed:
 
@@ -1116,9 +1215,10 @@ launcher will not reach the Bot from Cursor's backend.
    box): `agentdescent doctor`, `plan --probe`, `evolve --max-calls N`,
    `status`, `apply`. Named methods: `agentdescent algorithms list` /
    `show <name>`, then
-   `agentdescent algorithms run NAME PATH [cases.jsonl]` (init + plan in one
-   step; add `--rounds 1 --workers 1` for a quick trial; then `plan --probe`
-   and `evolve --max-calls N` after yes) — or MCP `list_algorithms` /
+   `agentdescent algorithms run NAME PATH [cases.jsonl] --model <model>
+   [--base-url <url>]` (init + plan in one step; add `--rounds 1 --workers 1`
+   for a quick trial; then `plan --probe` and `evolve --max-calls N` after
+   yes) — or MCP `list_algorithms` /
    `describe_algorithm` when the HTTP MCP below is wired. The skill
    falls back to those verbs when MCP tools are absent.
 3. **MCP (optional, not auto-wired).** Serve the tools over HTTP on loopback
@@ -1412,6 +1512,35 @@ def _codex_mcp_command(cfg: str) -> Optional[str]:
     return _quoted_scalar(line.group(1)) if line else None
 
 
+def _codex_mcp_inspect(path: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Inspect Codex's ``config.toml`` for ``mcp_servers.agentdescent``.
+
+    Returns ``(state, dead_launcher, error)``. Invalid TOML yields
+    ``("broken", None, reason)`` so ``doctor`` flags a corrupt config instead
+    of reporting ``mcp ok`` (#1450).
+    """
+    cfg = _read(path)
+    if cfg is None:
+        return "missing", None, None
+    data, err = _parse_toml(cfg)
+    if err is not None:
+        return "broken", None, f"invalid TOML in {path}: {err}"
+    if data is not None:
+        servers = data.get("mcp_servers")
+        entry = servers.get("agentdescent") if isinstance(servers, dict) else None
+        if not isinstance(entry, dict):
+            return "missing", None, None
+        cmd = entry.get("command")
+        mcp, dead = _mcp_from_command(True, cmd if isinstance(cmd, str) else None)
+        return mcp, dead, None
+    fallback_err = _codex_toml_conflict_error(cfg)
+    if fallback_err is not None:
+        return "broken", None, f"invalid TOML in {path}: {fallback_err}"
+    present = bool(re.search(r"^\s*\[mcp_servers\.agentdescent\]", cfg, re.M))
+    mcp, dead = _mcp_from_command(present, _codex_mcp_command(cfg) if present else None)
+    return mcp, dead, None
+
+
 def _dsh_mcp_command(patch: str) -> Optional[str]:
     """The mcp-client ``command:`` inside our marked ``cordis.patch.yml`` block."""
     if DSH_BLOCK_START not in patch:
@@ -1517,6 +1646,7 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
         raise ValueError(f"unknown host {host!r}; choose from {sorted(HOSTS)}")
     home, honour_env = _resolve_home(home)   # explicit home is the whole world (#410)
     dead: Optional[str] = None
+    mcp_error: Optional[str] = None
     if host == "dsh":
         root = _dsh_root(home, honour_env)
         skill = os.path.join(root, "skills", "agentdescent", "SKILL.md")
@@ -1534,10 +1664,9 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
     elif host == "codex":
         root = _codex_root(home, honour_env)
         skill = os.path.join(root, "skills", "agentdescent", "SKILL.md")
-        cfg = _read(os.path.join(root, "config.toml")) or ""
-        # A live table header, not a substring: a commented-out one is not wired.
-        present = bool(re.search(r"^\s*\[mcp_servers\.agentdescent\]", cfg, re.M))
-        mcp, dead = _mcp_from_command(present, _codex_mcp_command(cfg) if present else None)
+        cfg_path = os.path.join(root, "config.toml")
+        mcp, dead, mcp_error = _codex_mcp_inspect(cfg_path)
+        cfg = (_read(cfg_path) or "") if mcp == "ok" else ""
         # Our own block from before #404 has no `env_vars`: Codex starts that
         # server without the provider keys. Re-running `install` repairs it.
         legacy_block = mcp == "ok" and _is_legacy_codex_block(cfg)
@@ -1568,6 +1697,8 @@ def host_status(host: str, *, home: Optional[str] = None) -> Dict[str, str]:
     info = {"state": state, "skill": skill_state, "mcp": mcp, "path": skill}
     if dead:
         info["mcp_launcher"] = dead
+    if mcp_error:
+        info["mcp_error"] = mcp_error
     if host == "grok-bot":
         # The skill Grok Bot actually loads is the saved user skill, not the
         # scaffold (#675): a stale one is stale whatever the scaffold says, and

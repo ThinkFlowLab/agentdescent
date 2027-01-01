@@ -88,3 +88,75 @@ def test_unreadable_plan_spec_is_a_stderr_line_without_json(tmp_path, capsys):
     out, err = capsys.readouterr()
     assert out == ""
     assert err.startswith("error: spec ")
+
+
+# Hand-edited specs must reject invalid rounds and workers before a run exists (#1456).
+def _count_spec(tmp_path, counts):
+    path = tmp_path / "counts.json"
+    path.write_text(json.dumps({
+        "kind": "text", "target": "Be helpful.",
+        "data": {"inline": [{"prompt": f"q{i}", "gold": "a"} for i in range(8)]},
+        "agent": "echo",
+        "evolve": {"seed": 0, **counts},
+    }))
+    return str(path)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("command", ["plan", "evolve", "evolve-detach"])
+@pytest.mark.parametrize("field", ["rounds", "n_workers"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, False, "2"])
+def test_cli_rejects_invalid_rounds_and_workers_before_creating_run(
+        tmp_path, monkeypatch, capsys, field, value, command, as_json):
+    from agentdescent import runstore
+
+    store = tmp_path / "runs"
+    monkeypatch.setenv("AGENTDESCENT_HOME", str(tmp_path / "home"))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("invalid counts must not create or launch a run")
+
+    monkeypatch.setattr(runstore, "create", forbidden)
+    monkeypatch.setattr(runstore, "launch", forbidden)
+    path = _count_spec(tmp_path, {field: value})
+    args = ["--store", str(store), command.split("-")[0], path]
+    if command == "evolve-detach":
+        args.append("--detach")
+    if as_json:
+        args.append("--json")
+    assert cli.main(args) == 2
+    out, err = capsys.readouterr()
+    message = json.loads(out)["error"] if as_json else err
+    assert f"evolve.{field}: must be an integer >= 1, got {value!r}" in message
+    if as_json:
+        assert json.loads(out)["ok"] is False
+    else:
+        prefix = "error: " if command == "plan" else "spec error: "
+        assert out == "" and err.startswith(prefix)
+    assert not store.exists()
+    assert not (tmp_path / "home" / "runs").exists()
+
+
+@pytest.mark.parametrize("counts", [
+    {}, {"rounds": 1, "n_workers": 1}, {"rounds": 2, "n_workers": 3},
+    {"rounds": None, "n_workers": None},
+])
+def test_cli_accepts_valid_rounds_and_workers(tmp_path, monkeypatch, capsys, counts):
+    from agentdescent import runstore
+
+    store = tmp_path / "runs"
+    path = _count_spec(tmp_path, counts)
+    assert cli.main(["--store", str(store), "plan", path, "--json"]) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert planned["ok"] is True
+
+    class ReachedCreate(Exception):
+        pass
+
+    def reached(*args, **kwargs):
+        raise ReachedCreate()
+
+    monkeypatch.setattr(runstore, "create", reached)
+    with pytest.raises(ReachedCreate):
+        cli.main(["--store", str(store), "evolve", path])
+    assert not store.exists()

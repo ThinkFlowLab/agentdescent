@@ -946,6 +946,7 @@ def _compose_policy_slot(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     kwargs.update({k: v for k, v in defaults.items() if k not in spec.evolve})
     kwargs.update(_evolve_pass_through(spec.evolve))
     kwargs.update(overrides)
+    _resolve_evolve_counts(kwargs, defaults, _evolve_pass_through(spec.evolve))
 
     # `policies` and `agg_config` are generic and were being dropped on the
     # floor here -- written in the spec, no error, no effect. They configure the
@@ -1208,6 +1209,24 @@ def _limit_from_knobs(knobs: Dict[str, Any]) -> Optional["CallLimit"]:
 
 
 
+def _check_positive_evolve_count(key: str, value: Any) -> None:
+    """Rounds and workers are whole counts >= 1, as in ``init`` (#1456)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SpecError(f"evolve.{key}: must be an integer >= 1, got {value!r}")
+
+
+def _resolve_evolve_counts(knobs: Dict[str, Any], *layers: Mapping[str, Any]) -> None:
+    """Validate effective counts; a null layer means the preceding default."""
+    for key in ("rounds", "n_workers"):
+        if key not in knobs or knobs[key] is None:
+            knobs.pop(key, None)
+            for layer in layers:
+                if layer.get(key) is not None:
+                    knobs[key] = layer[key]
+        if key in knobs:
+            _check_positive_evolve_count(key, knobs[key])
+
+
 def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
     """Refuse a ``spec.evolve`` entry that ``evolve()`` could not use as given.
 
@@ -1240,6 +1259,8 @@ def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
                 f"{sorted(_json_knobs(params))}")
         if value is None:
             continue
+        if key in ("rounds", "n_workers"):
+            _check_positive_evolve_count(key, value)
         if key in _EVOLVE_OBJECT_KNOBS_HANDLED or key in _json_knobs(params):
             continue
         raise SpecError(
@@ -1257,15 +1278,16 @@ def _evolve_pass_through(evolve_knobs: Mapping[str, Any]) -> Dict[str, Any]:
     mapping) means "use the engine / compose default" and is dropped, so it
     cannot clear ``strategy`` / ``run`` / ``propose`` / ``policies`` /
     ``agg_config`` that ``compose`` just built. Optional JSON knobs may keep
-    ``null`` (their evolve() default is ``None``); non-Optional ones like
-    ``rounds`` are a separate plan/run gap. See #392.
+    ``null`` (their evolve() default is ``None``).
+    ``rounds`` and ``n_workers`` drop null too, so null uses the kind's or
+    algorithm's default (#1456). See #392.
     """
     import inspect
 
     params = inspect.signature(evolve).parameters
     keep_null = set(_json_knobs(params))
     return {k: v for k, v in evolve_knobs.items()
-            if v is not None or k in keep_null}
+            if v is not None or (k in keep_null and k not in ("rounds", "n_workers"))}
 
 
 def _json_knobs(params: Mapping[str, Any]) -> List[str]:
@@ -1594,6 +1616,8 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     # -- knobs: kind defaults < spec.evolve < caller overrides ------------------
     knobs: Dict[str, Any] = {**defaults, **(ov.knobs if ov else {}),
                              **_evolve_pass_through(spec.evolve), **overrides}
+    _resolve_evolve_counts(knobs, defaults, ov.knobs if ov else {},
+                           _evolve_pass_through(spec.evolve))
     # A run-level call cap, from `max_calls` / `max_usd` (+ `usd_per_call`) or
     # from a caller's own CallLimit. Validated here, where `plan` also reaches,
     # so a negative or non-numeric cap is refused before a run directory exists.

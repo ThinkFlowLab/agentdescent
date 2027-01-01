@@ -10,10 +10,10 @@ until step 4.
 
 ## 1. Install
 
-Install **0.11.0** from PyPI with its MCP extra:
+Install **0.13.0** from PyPI with its MCP extra:
 
 ```bash
-pip install "agentdescent[mcp]>=0.11.0"
+pip install "agentdescent[mcp]>=0.13.0"
 ```
 
 Or, from a source checkout:
@@ -118,7 +118,7 @@ after the command returns.
 Pass `--algorithm archive_selection` to watch a named algorithm (from
 `agentdescent algorithms list`) run the same offline example end to end. Only
 algorithms that work against the offline agent are accepted; any other name is
-refused with the `agentdescent algorithms run NAME <path> <cases.jsonl>` command
+refused with the `agentdescent algorithms run NAME <path> <cases.jsonl> --model <model> [--base-url <url>]` command
 that runs it for real with your model.
 
 ## 3. Put it in your agent
@@ -217,7 +217,7 @@ Three things change from the demo: your directory, your cases, and a real agent
 instead of the offline one.
 
 ```bash
-agentdescent init ./my-skill --data cases.jsonl --out spec.json
+agentdescent init ./my-skill --data cases.jsonl --out spec.json --model <model> [--base-url <url>]
 agentdescent plan spec.json          # validates and prices it; runs nothing
 agentdescent plan spec.json --probe  # + one minimal call per model, so a dead
                                      #   key/endpoint/model/subscription is
@@ -234,6 +234,16 @@ no worker CLI installed it writes `claude_code` as a placeholder and warns;
 the `host` CLI is checked on its own: it comes from the plugin's format (a
 `.claude-plugin/` tree needs `claude`), so an installed `agent` does not make
 a missing host pass, and `plan`, `evolve` and MCP `start` refuse it by name.
+`init`, `algorithms run` and MCP `algorithm_spec` read that format from the
+directory: `.claude-plugin/` is `claude_code` (or `codex` when the package is
+inside Codex's plugin directory, `$CODEX_HOME/plugins/` or
+`~/.codex/plugins/`, where `codex plugin add` installs the same package;
+#1437), `cordis.patch.yml` or a
+`package.json` with a `dsh` key is `dsh`, `config.toml` or `.codex/` is
+`codex`, and `opencode.json` / `opencode.jsonc`, `.opencode/` or a singular
+`skill/` directory is `opencode`. With no marker the spec keeps `"host": "dsh"`;
+when there is no marker, or markers of more than one host, a warning names the
+`host` field to set (#1414).
 
 The reflector (the model that proposes each edit) is an `openai_compatible`
 call, and `init` never guesses its model or endpoint: it writes `<your-model>`

@@ -14,8 +14,8 @@ written back until the user says so.
 doctor → plan → start → status/show → apply (plus cancel/resume, diagnose,
 list/describe/algorithm_spec).
 Do not reach for audit_*, release, platform, experience, or other satellites
-unless the user asked and the server was started with `--advanced` /
-`AGENTDESCENT_MCP_ADVANCED=1`. See docs/mcp-path-a.md.
+unless the user asked and `AGENTDESCENT_MCP_ADVANCED=1` is set on the server.
+See docs/mcp-path-a.md.
 
 ## Zero-key try first
 
@@ -36,8 +36,10 @@ real model and a key):
 Then continue with The procedure for a real run on the user's files. If
 `demo` refuses a card (unknown name, or a kind with no offline fixture),
 surface that error — the same words the CLI prints — and offer
-`algorithm_spec` (or `agentdescent algorithms run NAME <path> <cases.jsonl>`)
-after `doctor`. Do not invent a keyless path for those cards.
+`algorithm_spec` with the user's `model` / `base_url` after `doctor`.
+Without MCP: `agentdescent algorithms run NAME <path> <cases.jsonl>
+--model <model> [--base-url <url>]` after `doctor`. Do not invent a
+keyless path for those cards.
 
 ## The procedure
 
@@ -73,32 +75,36 @@ after `doctor`. Do not invent a keyless path for those cards.
      one) before naming one; filter by kind so ineligible cards are not offered.
      Same-name `examples/<algo>/` research ports are source-only and may differ
      in fidelity — `plan` echoes `fidelity` / `research_port` / `fidelity_note`;
-     never claim the paper port ran when only the card did. **Hard contract (#384):** Path A names **cards only**; MethodPolicy / full ports stay `python -m examples…` until a scoped card issue lands. The same data is in
-     `agentdescent algorithms list` / `show`. To build the spec for one,
+     never claim the paper port ran when only the card did. **Hard contract (#384):** Path A names **cards only**; MethodPolicy / full ports stay `python -m examples…` until a scoped card issue lands. To build the spec for one,
      call `algorithm_spec` (name, absolute `path`, absolute `cases`, optional
      `params` object, `rounds`/`workers` 1/1 for a quick trial): it writes the
      starter spec under `$AGENTDESCENT_HOME` (`agentdescent.<name>.spec.json`,
      inside the operator's write allowlist; pass `out` for another allowed root,
      never inside a directory target), plans it, and returns `spec` to pass to
-     `start` after the user's yes -- the MCP form of `agentdescent algorithms
-     run`. Hosts that expose slash
+     `start` after the user's yes. Hosts that expose slash
      commands also ship `/algorithms` (Claude `/agentdescent:algorithms`,
      OpenCode `/agentdescent/algorithms`, Codex `/prompts:algorithms`) for
      list / show / run. To compare methods on the user's
-     own spec, offer `agentdescent tournament <spec> --algorithm default
-     --algorithm NAME` (same budget per arm; the winner is the best mean over
-     seeds, and a tie is reported as a tie). Run its `--dry-run` first and quote
-     the total call estimate before starting. Offer one only when the user asks
-     for a specific method or the artifact clearly fits it; the default recipe
-     for the kind is otherwise the right answer. Never invent a name -- `plan`
+     own spec, tournament is CLI-only: suggest the command to the user
+     rather than looking for a tool (same budget per arm; the winner is the
+     best mean over seeds, and a tie is reported as a tie). Ask them to
+     dry-run first and quote the total call estimate before starting.
+     Without MCP: `agentdescent tournament <spec> --algorithm default
+     --algorithm NAME`; run its `--dry-run` first. Offer one only when the
+     user asks for a specific method or the artifact clearly fits it; the
+     default recipe for the kind is otherwise the right answer. Never invent a name -- `plan`
      rejects it. The spec can carry parameters under
      `algorithm: {name, params}`; explicit `policies` / `evolve` fields in the
      same spec still override the algorithm's defaults. `plan` echoes what was
      resolved and what it costs.
-     For a quick first look at a named method, `agentdescent algorithms run
-     NAME PATH [cases.jsonl] --rounds 1 --workers 1` (same flags on `init`)
-     writes a one-round, one-worker spec and plans it, so the call estimate is
-     small; quote that estimate, then scale the flags up once it works.
+     For a quick first look at a named method, call `algorithm_spec` with
+     `rounds`/`workers` 1/1 and the user's `model` / `base_url` (and `key_env`
+     when several keys are set — never guess a model): it writes a one-round,
+     one-worker spec and plans it, so the call estimate is small; quote that
+     estimate, then scale the rounds and workers up once it works. Without MCP:
+     `agentdescent algorithms run NAME PATH [cases.jsonl] --model <model>
+     [--base-url <url>] --rounds 1 --workers 1` (same flags on `init`; add
+     `--key-env` when several keys are set).
    - No data? Offer to draft 12 to 20 cases into `eval/cases.jsonl`
      (`{"prompt": ..., "gold": ...}` per line) and have the user check them.
      Fewer than 12 leaves under 4 held-out cases at the default `held_out_frac`
@@ -141,26 +147,29 @@ after `doctor`. Do not invent a keyless path for those cards.
    (cost is rounds x n_workers x tasks). Starting a run whose size the user has
    not seen is the one thing this procedure exists to prevent.
    The first time a spec names a model or endpoint, run the plan **with the
-   probe on**: `agentdescent plan <spec> --probe`, or the MCP
-   `plan(spec, probe=true)`. It sends one minimal call per model-backed agent
-   and answers "will start work" before a run exists. If it refuses, give the
-   user its `next` (renew the plan, fix the model name or key) and do **not**
-   call `start` -- a refused probe is the run failing in round one, found one
-   step earlier. A refusal prints `ok: false` and `ready: false` on both
-   surfaces, so the same check reads the same answer whichever one you drive.
-   Give the first real run a **per-call cap** too: `max_calls` (and `max_usd`
-   with `usd_per_call` when a price is known) on the MCP `plan` / `start` call,
-   or `--max-calls N` (`--max-usd` beside `--usd-per-call`) on the CLI. The call
-   that would cross the cap is never made, so one round cannot outspend it;
-   start at the plan's `agent_calls_upper_bound`, smaller for a trial.
-   `--budget` is the older dollar bound: it is checked between rounds and can
-   overshoot by a whole round.
-   To keep improving across sessions, offer `agentdescent campaign <spec>
-   --sessions N`; it works on a copy, reports the workspace/final target and
-   never touches the live target. Run its `--dry-run` first. A campaign has no
-   run id: install its result with the MCP `apply` tool using `from`=<final_target>
-   and `to`=<target> (dry_run=true first, then after asking without), or the CLI
-   form `agentdescent apply --from <final_target> --to <target> --dry-run`.
+   probe on**: `plan(spec, probe=true)`. It sends one minimal call per
+   model-backed agent and answers "will start work" before a run exists. If
+   it refuses, give the user its `next` (renew the plan, fix the model name
+   or key) and do **not** call `start` -- a refused probe is the run failing
+   in round one, found one step earlier. A refusal prints `ok: false` and
+   `ready: false`. Give the first real run a **per-call cap** too: `max_calls`
+   (and `max_usd` with `usd_per_call` when a price is known) on the `plan` /
+   `start` call. The call that would cross the cap is never made, so one
+   round cannot outspend it; start at the plan's `agent_calls_upper_bound`,
+   smaller for a trial. Without MCP: `agentdescent plan <spec> --probe`,
+   then after a yes `agentdescent evolve <spec> --max-calls N` (`--max-usd`
+   beside `--usd-per-call` when a price is known). `--budget` is the older
+   dollar bound: it is checked between rounds and can overshoot by a whole
+   round.
+   To keep improving across sessions, campaign is CLI-only: suggest the command to the user
+   rather than looking for a tool; it works on a copy,
+   reports the workspace/final target and never touches the live target.
+   Ask them to dry-run first. A campaign has no run id: install its result
+   with the MCP `apply` tool using `from`=<final_target> and `to`=<target>
+   (dry_run=true first, then after asking without), or the CLI form
+   `agentdescent apply --from <final_target> --to <target> --dry-run`.
+   Without MCP: `agentdescent campaign <spec> --sessions N`; run its
+   `--dry-run` first.
 4. **`start`**. It replies with `host_model_route` when the spec uses
    `host_model` -- report the route it actually got (`sampling`, or a CLI name)
    rather than assuming; only the sampling route dies with this session.
@@ -187,8 +196,9 @@ after `doctor`. Do not invent a keyless path for those cards.
    call `rsi` (it reads the consolidation archive, not a run store) rather than
    extrapolating from one run.
 6. **Ask before `apply`.** It overwrites the target (`show` names it); it backs
-   up first. Tell the user the backup path afterwards. If the result has
-   `noop: true` (also visible in `show`'s `apply_plan` and `--dry-run`), the target
+   up first. Preview with `apply(..., dry_run=true)`. Tell the user the backup
+   path afterwards. If the result has `noop: true` (also visible in `show`'s
+   `apply_plan` and an `apply` call with `dry_run=true`), the target
    already matches the run: nothing was written and there is no backup, so say
    "nothing changed", not "applied".
    An evolved prompt or skill is *instruction-shaped by construction* -- that is
@@ -431,5 +441,7 @@ agentdescent evolve spec.json --max-calls N --detach
 agentdescent status <run_id>
 agentdescent show   <run_id>
 agentdescent apply  <run_id> --dry-run
+agentdescent tournament <spec> --algorithm default --algorithm NAME --dry-run
+agentdescent campaign <spec> --sessions N --dry-run
 agentdescent safety --archive PATH        # also: portfolio, audit <run_id>, exam
 ```

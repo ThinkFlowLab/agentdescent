@@ -103,7 +103,7 @@ being counted — the same rule that reclaims its directory.
     filesystems have their own opinions about atomicity. That is the work a
     cross-machine claim needs, and it has not been done.
 
-## Isolation strength — three levels
+## Isolation strength — four levels
 
 Lifetime and isolation are different questions. The pool answers the first for
 every provider; which provider you choose answers the second.
@@ -112,7 +112,7 @@ every provider; which provider you choose answers the second.
 |---|---|---|---|---|
 | `WorkspaceProvider` (default) | **the whole host** | **the host's** | your user's | timeout only (POSIX: rlimits) |
 | `ContainerProvider` | the workspace only | off unless asked | no capabilities, not root | memory / CPU, every platform |
-| remote / microVM | — | — | — | not implemented |
+| `FlooProvider` | the workspace only | off unless asked | a micro-VM on Floo, not this machine | memory / CPU, per spec |
 
 **What the default does not stop.** A trimmed environment redirects a *lookup*,
 not a *path*. `HOME` points inside the workspace, so `~/.aws/credentials` misses
@@ -164,6 +164,44 @@ files it writes are yours to delete.
     Containers share the host kernel and escapes exist. This is a large step up
     from a trimmed environment and it is not a licence to run deliberately
     hostile code. For that you want a VM boundary, which this does not provide.
+
+## Remote: a micro-VM on Floo
+
+`FlooProvider` is the VM boundary the container warning above points at.
+Candidate code runs in an isolated sandbox on [Floo](https://getfloo.com)
+instead of on this machine, so the host filesystem, network and credentials
+are not reachable from it at all. It is opt-in and needs the SDK plus a key:
+
+```bash
+pip install "agentdescent[floo]"    # Python >= 3.10; the core needs neither
+export FLOO_API_KEY=...             # or FLOO_KEY; FLOO_ORG_ID for a person's key
+```
+
+```python
+from agentdescent.sandbox import SandboxPool
+from agentdescent.sandbox_floo import FlooProvider
+
+pool = SandboxPool(FlooProvider(), max_sandboxes=8)
+run = code_runner(["python", "main.py"], test_cmd=["pytest", "-q"],
+                  sandbox_pool=pool)
+```
+
+Staging is unchanged: the tree is materialised on the host exactly as for
+the other providers. Only execution moves: each gate command syncs the
+workspace up to `/work` in the sandbox, runs there, and syncs the result
+back, exiting with the command's own code, so setup, tests and entrypoint
+see one continuous workspace. Sync is overwrite-only in both directions
+(deletions do not propagate, symlinks are not followed), which is the limit
+of a file-API sync rather than a bind mount.
+
+The spec fields mean what they mean for containers: `network` is off unless
+it says `"inherit"`, `memory_mb`/`cpu` size the sandbox, `env_allowlist`
+names are the only variables forwarded (values travel over the SDK
+connection, never on an argv), and `image` is a registry tag overriding the
+provider's; with neither, the SDK's default Debian+Python image runs.
+`SandboxSpec(timeout_s=...)` caps one sandbox's lifetime; the provider's
+`timeout=` (one hour by default) is the ceiling otherwise, and releasing
+the lease terminates the sandbox either way.
 
 ## The environment is part of a measurement
 

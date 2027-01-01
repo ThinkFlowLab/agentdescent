@@ -6,6 +6,1497 @@ All notable changes to AgentDescent are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-25
+
+### Added
+
+- `FlooProvider` remote/microVM sandbox provider (`agentdescent/sandbox_floo.py`)
+  behind the `floo` optional extra, implementing the `SandboxProvider` protocol
+  with closed defaults mirroring the container provider (#1398).
+
+### Fixed
+
+- `tournament` and `campaign` no longer drop the spec's algorithm params when a
+  named arm (or `--algorithm`) repeats the algorithm the spec already runs, so
+  the `evoskill` arm on the demo skill_library evoskill spec measures the same
+  recipe as `default` instead of scoring 0.500 against 1.000 (#1401).
+
+- `tournament` and `campaign` now warn on stderr, like `plan` / `evolve`, when an
+  arm runs a demo offline reflector with an algorithm that does not read its
+  reply protocol (for example an `archive_selection` arm on the
+  `demo --algorithm evoskill` spec, which scores 0.000), in the human, `--json`
+  and `--dry-run` forms (#1403).
+
+- `apply <run_id> --install-to <host-or-path>` (and MCP `apply(install_to=...)`)
+  on a `skill_library` run no longer copies the run's own top-level `spec.json`
+  into the host skills root. `demo --kind skill_library --dir D` keeps its spec
+  at `D/spec.json` inside the library target, so the host root received
+  `spec.json` next to the evolved skills. Plain `apply <run_id>` back to the
+  target and `--to <dir>` are unchanged (#1405).
+
+- `apply <run_id> --install-to <host-or-path>` (and MCP `apply(install_to=...)`)
+  on a `kind: skill_dir` run now installs the skill as
+  `<skills root>/<skill>/SKILL.md`, named after the target directory, instead of
+  writing `SKILL.md` flat into the host skills root where no host finds it and a
+  second skill_dir install would overwrite it. `--to <dir>` is unchanged (#1406).
+
+- `apply --from <dir> --install-to <host-or-skills-root>` (and MCP
+  `apply(from=..., install_to=...)`), the way a `campaign` result is installed,
+  now follows the host-install rules of `apply <run_id> --install-to`: a
+  `skill_dir` artifact lands in `<skills root>/<skill>/` instead of flat in the
+  skills root, and a `skill_library` artifact leaves out the library's own
+  top-level `spec.json` and its `cases.jsonl`. `--from <dir> --to <dir>` is
+  unchanged (#1409).
+
+- `apply <run_id> --install-to <host-or-skills-root>` on a run that evolved a
+  single text artifact, and `apply --from <file> --install-to ...` on a text
+  file (also MCP `apply(install_to=...)`), are now refused before anything is
+  written. When the host skills root did not exist yet, the text used to be
+  written as a regular file at the skills root path (`~/.codex/skills`), and
+  every later skill install into that host failed. `--to FILE` is unchanged
+  (#1411).
+
+- A spec for a directory target (`kind: plugin`, `skill_dir`, `skill_library`,
+  `agent_dir`) now loads files up to its `agg_config.trust_region_chars`
+  (32,000 by default) instead of the library's `TreeSpec` default of 28,000
+  bytes, so the AgentDescent plugin and skill that `install` writes
+  (`SKILL.md`, 28,334 bytes) and the dsh plugin (`lib/index.js`, 30,288 bytes)
+  can be planned again. When a file is over the cap, `plan` and MCP
+  `algorithm_spec` name `agg_config.trust_region_chars`, which the spec can
+  raise, instead of only the Python `TreeSpec` API (#1413).
+
+- `init <dir> --kind plugin`, `algorithms run ... --kind plugin` and MCP
+  `algorithm_spec(..., kind="plugin")` now read the plugin host from the
+  directory layout: a Codex bundle (`skills/` + `config.toml`) gets
+  `"host": "codex"` and an OpenCode bundle (`skill/` + `opencode.jsonc`) gets
+  `"host": "opencode"`, instead of `"host": "dsh"`, which made `plan` ask to
+  install `dsh`. Claude Code and dsh plugins keep `claude_code` / `dsh`. When no
+  host marker is found, or markers of more than one host are, a warning names
+  the `host` field (#1414).
+
+- `init`, `algorithms run`, MCP `algorithm_spec` and `plan` now say when a
+  `skill_dir` target has no root `SKILL.md` but holds skills below it -- a host
+  skills root with one skill, a host root such as `~/.codex`, or the Grok Bot
+  scaffold. The starter-spec writers warn, and `plan`'s note names the skill
+  directory to point `target` at (or the `skills/` directory with
+  `kind: skill_library` when there are several) instead of the
+  `missing-skill-md` "fix the frontmatter" note. The guessed kind is unchanged,
+  and a plain directory without `SKILL.md` keeps the old note (#1417).
+
+- `apply <run_id> --install-to grok-bot` on a run that evolved a single text
+  artifact, and `apply --from <file> --install-to grok-bot` on a text file (also
+  MCP `apply(install_to="grok-bot")`), are now refused like the other hosts: the
+  message says the artifact is a single text artifact and points to `--to FILE`
+  (MCP `to=FILE`). Before, the grok-bot hint listed
+  `/tmp/agentdescent-apply-<run_id>/<internal state key>` and suggested
+  `--to /tmp/agentdescent-apply-<run_id>`, which writes that path as a file, so
+  the listed file never existed. The grok-bot hints for `skill_dir` and
+  `skill_library` runs are unchanged (#1419).
+
+- `diagnose` (CLI and MCP) now reports a finished run that stopped on its
+  `max_calls` / `max_usd` cap before reaching the target as `budget-stop`, naming
+  the cap from `stop_detail`. The next step is
+  `agentdescent resume <run_id> --max-calls <N>` with a higher total cap (MCP:
+  `resume` with `max_calls=<N>`); for a `max_usd` cap it points at raising
+  `evolve.max_usd` and starting a new run. Before, such a run was reported as
+  `agent-failures` ("fix the skill/prompt or add cases"), or as
+  `partial-improvement` ("raise rounds") when a candidate had committed, so a
+  capped smoke run of an algorithm looked like a problem with the skill or the
+  agent (#1421).
+
+- Bare `plan` on a starter spec whose `model` / `default_base_url` are still
+  placeholders now says `next: re-run init / algorithms run with --model /
+  --base-url ...`, naming both starter writers as the error text does. It used
+  to name only `algorithms run`, a verb with a required algorithm `name` that a
+  user who wrote the spec with `init` (the Path A recipe) never ran. When the
+  cases file also has fewer than 4 rows, the `next` now names the cases-file
+  repair first, as `algorithms run` already does. `algorithms run`'s own `next`
+  is unchanged (#1423).
+
+- `apply --install-to grok-bot` (CLI and MCP `apply`, stored runs and
+  `--from`) now lists every file of the skill(s) in its "save ... as a user
+  skill" hint, including `references/rules.md` and evoskill-induced
+  `references/<slug>.md`. It used to list only `SKILL.md` files, so a default
+  `skill_dir` run, whose learned change is in `references/rules.md`, was saved
+  to Grok Bot without what it learned. A `skill_library`'s top-level
+  `spec.json` / `cases.jsonl` stay unlisted (#1425).
+
+- `show` (CLI, `show --json` and MCP `show`) now reads the original tree of a
+  spec run with the same `TreeSpec` the run loaded it with, whose per-file cap
+  follows `agg_config.trust_region_chars` (#1413). A run on the shipped
+  AgentDescent skill (`skill_dir`) or an installed Codex / OpenCode bundle
+  (`plugin`), whose `SKILL.md` is 28,334 bytes, no longer shows every unchanged
+  file as newly added (`--- /dev/null`). When the original still cannot be read,
+  human `show` output prints the `diff_note` before the diff, and a note caused
+  by the per-file cap names `agg_config.trust_region_chars` instead of only the
+  Python `TreeSpec` API (#1427).
+
+- `apply <run_id> --install-to <host-or-skills-root>` (also MCP
+  `apply(install_to=...)`, and `--install-to grok-bot`) on a `kind: plugin` run
+  is now refused before anything is written. The run's tree is a whole host
+  bundle, and it used to be written as it is into the skills root with exit 0
+  (`~/.codex/skills/config.toml`, `prompts/`, `skills/agentdescent/`), while
+  the Grok Bot hint listed those bundle files as files to save as a user
+  skill. The error points at plain `apply <run_id>` (back to the plugin
+  target) or `--to <plugin dir>`. `skill_dir` / `skill_library` installs and
+  `--to` are unchanged (#1429).
+
+- `kind: plugin` with `host: opencode` rollout setup now also copies the
+  bundle's singular `skill/` (the layout `agentdescent install opencode`
+  writes, `skill/agentdescent/SKILL.md`) into the workspace's
+  `.opencode/skills/`, next to the existing `skills/` copy. Before, a rollout of
+  the installed OpenCode bundle had no `.opencode/` directory, so OpenCode ran
+  without the `agentdescent` skill and an edit to it could not change the
+  reward. A bundle with `skills/` is set up as before (#1431).
+
+- `plan`, `evolve` and MCP `plan` / `start` now refuse a `kind: plugin`,
+  `host: dsh` target that has no `package.json` (for example the harness home
+  `agentdescent install dsh` writes) with exit 2, before any run is created.
+  The message names `package.json`, the native package
+  `integrations/dsh-agentdescent`, and `kind: skill_dir` on
+  `<target>/skills/agentdescent`. Before, every rollout failed in setup with
+  `ERR_PNPM_NO_PKG_MANIFEST` and the run ended `0.000`. `init --kind plugin`,
+  `algorithms run --kind plugin` and MCP `algorithm_spec` warn with the same
+  pointer when they write the spec. A dsh plugin target with `package.json`,
+  and Codex, OpenCode and Claude Code plugin targets, are unchanged (#1432).
+
+- Concurrent first reads of the algorithm registry no longer see an empty or
+  half-filled registry. The lazy builtin load set its "loaded" flag before the
+  shipped cards were registered, so a thread that arrived during that import
+  (MCP servers run tool calls in parallel) got `list_algorithms` → `[]` or
+  `unknown algorithm '<name>'; available: []`. Other threads now wait for the
+  load to finish; the third-party entry-point load is guarded the same way
+  (#1435).
+
+- `init`, `algorithms run` and MCP `algorithm_spec` now write `"host": "codex"`
+  for a `.claude-plugin/` package inside Codex's plugin directory
+  (`$CODEX_HOME/plugins/` or `~/.codex/plugins/`), where `codex plugin add`
+  installs the shared Claude Code package. Before, that copy got
+  `"host": "claude_code"` and `plan` refused it and asked a Codex-only machine to
+  install `claude`. When a `claude_code` plugin host is missing `claude` and
+  `codex` is on PATH, the `init` warning and the `plan` refusal now also say that
+  Codex reads the same plugin format and suggest setting `"host": "codex"`
+  (#1437).
+
+- `init`, `algorithms run`, MCP `algorithm_spec` and `plan` now say that
+  `--kind plugin` (MCP `algorithm_spec`: `kind="plugin"`) evolves a Codex or
+  OpenCode plugin bundle, when a `skill_dir` kind was guessed for a directory
+  laid out as one (`skills/` + `config.toml` or `.codex/`, `skill/` +
+  `opencode.json(c)` or `.opencode/`). Before, such a bundle was guessed
+  `skill_dir` and the note only pointed at the skill inside it, while a Claude
+  Code or dsh plugin was guessed `plugin`. The guessed kind is unchanged (#1439).
+
+## [0.12.1] — 2026-12-11
+
+### Fixed
+
+- MCP `safety`, `portfolio`, and `audit_trace` descriptions no longer say
+  they are the same data as a CLI `--json` command, and `release_verify`
+  names the `release` tool rather than `agentdescent release --json`. CLI
+  `--help` is unchanged (#1348).
+
+- MCP `rsi` tool description names the `archive` field, not the CLI
+  `--archive` flag. CLI `--help` is unchanged (#1350).
+
+- Path A MCP server instructions name `AGENTDESCENT_MCP_ADVANCED=1` as the
+  way to expose advanced tools, and no longer tell hosts to restart with
+  `--advanced`. CLI `mcp --help` is unchanged (#1352).
+
+- The installed host skill names `AGENTDESCENT_MCP_ADVANCED=1` as the way
+  to expose advanced MCP tools, and no longer tells hosts the server was
+  started with `--advanced`. CLI `mcp --help` is unchanged (#1354).
+
+- The installed host skill's Path A algorithm-card procedure names
+  `list_algorithms` / `algorithm_spec` (and `model` / `base_url`) for a
+  named card, and no longer presents CLI `algorithms list` / `run` as the
+  MCP path. The Without MCP recipes are unchanged (#1356).
+
+- The installed `/evolve` and `/algorithms` slash commands name
+  `list_algorithms` / `describe_algorithm` / `algorithm_spec` (and
+  `plan` with `probe=true`) for a named card, and no longer present CLI
+  `algorithms list` / `show` or `init --algorithm` as the MCP path. The
+  Without MCP recipes are unchanged (#1358).
+
+- `algorithms run` without `--model` / `--base-url` now names re-running
+  with those flags (or filling the placeholders) in both the human `next:`
+  and `--json` `next`, instead of only `plan --probe` on a spec that will
+  exit 2. `plan` on that placeholder spec prints the same repair. `init`
+  and MCP `algorithm_spec` wording are unchanged (#1360).
+
+- The installed host skill's Path A plan procedure now names
+  `plan(spec, probe=true)` and the `max_calls` / `max_usd` fields on
+  `plan` / `start`, not CLI `plan --probe` or `--max-calls`. The
+  Without MCP alternative and cheatsheet still name the CLI flags
+  (#1362).
+
+- The installed host skill's Path A apply procedure now names
+  `dry_run=true` on the `apply` tool, not CLI `--dry-run`, as where
+  `noop: true` is visible. The Without MCP cheatsheet still names the
+  CLI flag (#1364).
+
+- The installed host skill's Path A zero-key demo-refusal now names
+  `algorithm_spec` with `model` / `base_url` after `doctor`, not CLI
+  `algorithms run`. The Without MCP alternative still names the CLI
+  recipe (#1366).
+
+- `algorithms run --json` and MCP `algorithm_spec` now keep the plan's
+  notes (algorithm, layout, validity, held-out) alongside init's report
+  notes, so the human "+N more; --json lists every note" line is true
+  (#1368).
+
+- The installed host skill's Path A algorithm-card procedure now frames
+  tournament as CLI-only and tells the host to suggest the command to the
+  user, not look for a tool. The Without MCP alternative and cheatsheet
+  still name the CLI recipe (#1370).
+
+- The installed host skill's Path A plan step now frames campaign as
+  CLI-only and tells the host to suggest the command to the user, not
+  look for a tool. The Without MCP alternative and cheatsheet still
+  name the CLI recipe (#1372).
+
+- `agentdescent algorithms run` and `agentdescent init` now write `target` and a
+  user-given `data.path` (and a `score.cmd` grader file, if present) into the
+  starter spec as absolute paths, resolved against the directory that wrote it,
+  the same way MCP `algorithm_spec` already does. The written spec now plans and
+  evolves from any directory. Relative paths written into a spec by hand are
+  still resolved against the reader's directory as before (#1374).
+
+- `resume` (CLI and MCP) no longer relaunches a run that stopped at the caller's
+  `--max-calls` with no call cap. The caller's cap is stored with the run and a
+  resume re-applies it as a total over every launch of the run: a cap that is
+  already spent stops the resumed run before its first call, and its status says
+  `max_calls: N call(s) made, cap N`. `resume --max-calls M` and MCP
+  `resume(run_id, max_calls=M)` continue the run with a new total cap of `M`. A
+  relaunch also clears the previous launch's `stop_detail`, so the live status
+  shows only the cap this launch enforces. The operator ceiling
+  `AGENTDESCENT_MAX_CALLS` and the MCP Ticket keep their behaviour (#1375).
+
+- `agentdescent resume --json` and `agentdescent cancel --json` now print the
+  run's status object on stdout instead of the human status line, matching what
+  MCP `resume` / `cancel` return. The error path under `--json` was already JSON
+  (#658); plain output is unchanged (#1378).
+
+- `docs/testing-guide.md` now lists the offline agent / reflector pair that
+  `agentdescent demo --dir` writes for each kind (`skill_dir`, `text`,
+  `skill_library`, and the `evoskill` reflector), instead of naming only the
+  `skill_dir` pair. The `kind='text'` refusal for a workspace agent names
+  `agentdescent.demo:offline_text_agent`, and a failed CLI-agent call whose
+  stderr is longer than 400 characters keeps both its start and its final
+  exception line (#1380).
+
+- `agentdescent algorithms run` no longer says `next: fix <spec>` when plan
+  refused the cases file: too few cases names `add cases to <cases> until it has
+  at least 4`, and a missing cases path names `create <cases> …`, each followed
+  by the same `plan <spec> --probe` preflight. When the model / URL are still
+  placeholders, both repairs are named. MCP `algorithm_spec` returns the same
+  cases-file repair in host wording (#1382).
+
+- The reply of `resume` (CLI line, `resume --json`, MCP `resume`) no longer shows
+  the previous launch's `calls_cap` as the denominator. `runstore.launch` returned
+  the status before the detached child had written the cap it enforces, so
+  `resume --max-calls 12` on a run stopped at 6/6 answered `running calls=6/6`
+  (`--json`: `calls_cap: 6`, `user_max_calls: 12`). The relaunch now writes the
+  denominator this launch enforces, with the same rule the child applies: the
+  caller's total, lowered to the calls earlier launches made plus this launch's
+  per-launch allowance (run option, operator ceiling, Ticket number, or the spec's
+  `evolve.max_calls`). A resume with no caller total writes no `calls_cap` (#1384).
+
+- `agentdescent algorithms run` and MCP `algorithm_spec` no longer point `next`
+  at a bare `plan --probe` (human: `fix <spec>, then plan --probe`) when plan
+  refused a `module:attribute` ref that is the callable itself, such as
+  `--agent agentdescent.demo:offline_text_agent`. `next` now names the edit of
+  the written spec, `set "call": false on "agent" in <spec> ({"agent": {"ref":
+  "...", "call": false}})`, then the same preflight; MCP says it in tool
+  wording (#1386).
+
+- `agentdescent install dsh` now writes the hooks row's `configPath` as the
+  absolute path of the `hooks.json` it wrote, including when `--home` or
+  `DSH_HOME` moved the dsh root. The literal `~/.dsh/...` it wrote before was
+  never expanded by the `@deepseek-ai/dsh-hooks-claude-code` bridge, so the
+  SessionStart hook was never registered (#1388).
+
+- `plan` / `evolve` (CLI and MCP `plan`) now warn when the effective algorithm
+  is `evoskill` and `reflect` is one of the demo's `<EDITS>` offline reflectors
+  (`agentdescent.demo:offline_library_reflector` or
+  `agentdescent.demo:offline_reflector`). The warning names the replacement,
+  `{"ref": "agentdescent.demo:offline_evoskill_reflector", "call": false}` with
+  `"batch_size": 1`, instead of letting the run store the raw `<EDITS>` blob as
+  an induced skill. `docs/testing-guide.md` says that `evolve --algorithm
+  evoskill` does not swap the reflector (#1389).
+
+- The `skill_dir` offline agent (`agentdescent.demo:offline_agent`) now reads an
+  evoskill-induced `references/<slug>.md` before the seeded `references/rules.md`,
+  so `demo --kind skill_dir --algorithm evoskill` (CLI and MCP `demo`) reaches
+  `0.000 -> 1.000` instead of ending `0.000 -> 0.000` with exit 1. A learned
+  reference with no `COLUMN:` line falls back to `rules.md` (#1392).
+
+- `plan` / `evolve` (CLI and MCP `plan`) now warn when `reflect` is the demo's
+  evoskill offline reflector (`agentdescent.demo:offline_evoskill_reflector`)
+  and the effective algorithm on a tree kind (`skill_dir`, `skill_library`,
+  `agent_dir`) is not evoskill, such as `archive_selection` or the default
+  engine. That reflector answers evoskill's Proposer/Generator protocol, which
+  the tree `<EDITS>` parser drops as no proposal, so the run ended at the seed
+  reward with exit 0 and every round `considered: 0`. The warning names the
+  kind's `<EDITS>` demo reflector, or running it with evoskill. This is the
+  reverse of #1389; `docs/testing-guide.md` mentions it (#1394).
+
+- `demo --kind skill_dir --algorithm evoskill` now reports the induced
+  `references/column-amount.md` in "what it learned" (CLI text, `--json`, and MCP
+  `demo` `learned`) instead of the unchanged seed `rules.md -> 'COLUMN: id'`,
+  which a run that reached `1.000` never learned (#1396).
+
+## [0.12.0] — 2026-12-04
+
+### Added
+
+- An operator can set `AGENTDESCENT_MAX_CALLS` as a ceiling on the model calls
+  every run in this process may make. A caller's `--max-calls` lowers it but
+  cannot raise it, and a run that names no call cap still gets it; a run that
+  reaches the ceiling ends `done` with `stop_reason="budget"` and a
+  `stop_detail` naming the variable, whether the run is foreground or detached.
+  Calls only: a dollar ceiling needs a per-call price, which an un-priced run
+  does not have (#1082).
+
+- The MCP `plan` and `start` tools take `max_calls` and `max_usd`, so a host can
+  bound a run's model calls per call instead of only through the process-wide
+  `AGENTDESCENT_MAX_CALLS`. Both validate through the same rule the CLI uses (a
+  `max_usd` without a price refuses with the CLI's own sentence) and report
+  `call_limit` with what was asked for and what will be enforced; the operator's
+  ceiling lowers a caller's number and never raises it, and `start` launches the
+  detached run under the clamped cap (#1184).
+
+- The first-run surfaces now name the preflight and the per-call cap that
+  `docs/start.md` already documents: the shared host skill (and its Claude Code
+  and DSH renditions) tells a host to pass `max_calls` / `max_usd` on MCP
+  `plan` / `start` or `--max-calls` / `--max-usd` on the CLI, the
+  plugin-quickstart habits and the `docs/plugins.md` budget section point at the
+  same cap beside the older `--budget` overshoot warning, and the `next:` line
+  from `algorithms run` now reads `plan <spec> --probe, then evolve <spec>
+  --max-calls N` with N from the plan's own `agent_calls_upper_bound`. The
+  `demo --algorithm` footer gains the same two steps (`<N>` there: the footer
+  runs before a spec exists) and `--out spec.json`, so the steps have a path
+  (#1201).
+
+- `docs/bench-index.md` indexes the sixteen `bench/` modules that run on their
+  own: what each one measures, the command it takes, whether it runs offline or
+  needs a provider key, and the committed artefact under `bench/results/` when one
+  exists. `tests/test_bench_index.py` pins the page to the tree in both
+  directions, so a new bench module without a row fails the suite (#1239).
+
+- `status` shows a live run's call cap beside its spend — `calls=137/200` — where
+  it used to print a bare `calls=137`, so a reader can tell 137 of 200 from 137
+  of 20,000 before the run stops. `RunStatus.calls_cap` is written from the limit
+  the run actually enforces (the operator ceiling and a Ticket's remainder
+  included) and omitted from `status.json` when the run has no call cap, so an
+  uncapped or dollar-only run writes the same bytes as before (#1249).
+
+- `python -m bench` lists the benchmark modules that can be run on their own, one
+  line per module saying what it measures, and `python -m bench <name> ...`
+  dispatches to that module; an unknown name exits `2` with the list instead of a
+  traceback (#1262).
+
+- A long-horizon bench (`python -m bench.long_horizon`) evolves one playbook
+  across 5–15 sequential steps on a git ledger, with a deterministic offline
+  proposer and `DefaultAcceptance` gating each rewrite on held-out checks. It
+  reports retention, per-check forgetting (mean, max, fraction), paired transfer
+  on a fresh check set, and cost, alongside the refusals as well as the commits.
+  On its 3-seed run every seed ends at the domain's reachable ceiling and is
+  still a `forgetting` verdict, because two check families were erased on the
+  way (#941).
+
+- Every evidence card now says what reproduces it on one `command:` line — an
+  argv that `python -m tools.evidence_card --check` resolves offline, or
+  `no offline command -- <why>` when nothing in the repository reproduces the
+  claim — and the checker refuses a missing or unresolvable one by card name. The
+  11 published cards gained that line, and
+  `reports/evidence/results-baselines-plan-runs.json` pins the baselines plan's 18
+  runs, which `docs/results.md` asserted but nothing checked (#951).
+
+### Changed
+
+- A refused probe now prints one JSON contract on every surface: `ok: false`,
+  `ready: false` and `next` as the repair action. The MCP `plan` tool gains
+  `ready` (it had only `ok: false`), and `plan --probe --json` /
+  `algorithms run --probe --json` now set `ok: false` instead of `ok: true`, so a
+  host reads the same keys and reaches the same verdict whichever surface it
+  drives (#1175).
+
+  This supersedes the 0.11.0 entry (#1093), which said: "`--json` sets
+  `ready: false` while leaving `ok` about the plan itself, and a successful or
+  omitted probe is unchanged (#1093)." It now sets `ok: false` too, on both
+  surfaces, because a refusal is not success anywhere; a successful or omitted
+  probe is still unchanged.
+
+- The label-only controller now also runs on the `pull_request` `opened`,
+  `ready_for_review` and `reopened` events, so a new PR is labelled immediately
+  instead of waiting for a `schedule` tick. The cron moves from every 30 minutes
+  (48 declared slots, in practice two or three runs a day) to `17 */6 * * *`, a
+  backstop only; a `pull_request` run from a fork head is skipped by both jobs
+  because it cannot hold a write token (#1187).
+
+- `AGENTS.md` now describes the label controller as event-driven (`opened` /
+  `ready_for_review` / `reopened`, with a four-a-day cron backstop) instead of
+  "every 30 minutes" (#1197).
+
+### Fixed
+
+- `AGENTDESCENT_MAX_CALLS` is now a budget for one worker session, not a number
+  each run may ask for again: an MCP `start` after earlier runs is clamped to
+  what the Ticket has left, reports `call_limit.ticket` with ceiling/spent/
+  remaining, and refuses outright once the ceiling is spent (#1082). The clamp is
+  what the run is actually started with, not just what the reply says, and a
+  started run holds its cap until it reports, so two overlapping starts cannot
+  both take the remainder (#1082).
+
+  A run whose status cannot be read is no longer counted as free: the Ticket
+  refuses to start or resume anything until the run store is readable again,
+  instead of granting a remainder that may already be spent. A `max_usd` without
+  `usd_per_call` is still refused with the argument named in the message, now
+  from inside the same gate (#1196).
+
+  `resume` shares the same Ticket remainder as `start`: a run this server started
+  is relaunched with its ledger plus what is left, and a run it did not start is
+  registered and charged on its first resume here, its whole earlier ledger
+  counted, with no grant once that ledger fills the remainder.
+
+- `agentdescent snapshot eval --json` now prints `"ok": false` when a task in the
+  eval failed, instead of always `true` while the command exited 1. The field
+  matches the exit code again, like the `ok` field every other `--json` verb
+  derives; `n`, `reward` and `failed` are unchanged (#1179).
+
+- A spec whose `evolve` block sets `max_usd` without `usd_per_call` is refused with
+  `evolve.max_usd needs evolve.usd_per_call beside it` instead of advising a
+  `--usd-per-call` flag that `compose` refuses before the CLI reads it; the CLI and
+  run-store wording is unchanged (#1183).
+
+- `agentdescent show --diff` previews the same write `apply` performs: when the
+  directory backup a plan would take sits outside
+  `AGENTDESCENT_SURFACE_WRITE_DIRS`, its `apply_plan` reports that refusal --
+  naming the path and the allowed roots -- instead of listing the same files as
+  `written` (#1188).
+
+- `--json evolve` and `--json show` now include `stop_detail` when a run-level
+  cap stopped the run, so the machine output names the limit that fired instead
+  of only `"stop_reason": "budget"`. The key is omitted when no cap tripped, so
+  an uncapped payload keeps its previous shape (#1190).
+
+- The label controller skips a draft pull request instead of labelling it, so a
+  draft parked before it is ready no longer picks up `agent-pr` or a `risk:T*`
+  label and enter the review queue; a pull request marked ready is labelled as
+  before (#1192).
+
+- The MCP `plan` / `start` tools no longer answer an unpriced `max_usd` with the
+  CLI's `--usd-per-call` sentence: they now name `usd_per_call`, the argument the
+  host passes in the same tool call. A Python `runstore.launch` / `execute` caller
+  is told to set `usd_per_call` beside it, and the command line keeps its own
+  sentence unchanged (#1196).
+
+- A failed model call now records the tokens its provider reported -- a 4xx body,
+  or a stream that died after its last chunk -- so the run's totals and the
+  `max_tokens` meter no longer under-report what was spent. `Usage` gains
+  `failed_usage_attempts` and `failed_usage_tokens`, which report that part of
+  the bill; both are additive fields with defaults, and the accounting basis is
+  unchanged (#1202).
+
+- Sixteen annotation names `agentdescent` uses in annotations that nothing bound at
+  module scope now resolve there: `Union`, `Optional` and `Sequence` join existing
+  `typing` imports, `selection.py` gets a plain `import random`, and twelve
+  cycle-prone cross-module names sit behind `if TYPE_CHECKING:` blocks (seven new,
+  one extended). Static readers -- a type checker, a schema generator, the new
+  `tests/test_annotation_names.py` sweep -- now resolve all 24 sites. Runtime
+  `typing.get_type_hints()` is unchanged for the twelve names kept behind
+  `if TYPE_CHECKING:` (that block does not execute), which is why the issue scopes
+  this as AST-level; no annotation text, signature or generated API text changes
+  (#1203).
+
+- `agentdescent show --diff` previews every destination `apply` refuses, not
+  only the write-dir boundary: a text artifact whose target is a directory or
+  a symlink, and a tree whose root is a symlink, now appear as
+  `apply_plan.error` with `apply`'s own message, and `show` stays read-only
+  (#1204).
+
+- `agentdescent show --diff` and `apply --dry-run` no longer advertise a write
+  whose nearest existing parent is a regular file; the preview and the real
+  `apply` now name the blocking file (`cannot write <dest>: '<ancestor>' is a
+  file, not a directory`) instead of `File exists` on a destination that never
+  existed (#1208).
+
+- The controller workflow also runs on the `issues` events `labeled`, `unlabeled`
+  and `edited`, so an approval that someone voided by setting a label or editing
+  the issue is read in the same minute instead of at the next cron tick -- the
+  schedule once skipped 14 h 16 min (#1209).
+
+- The default `demo` footer (and `demo --kind skill_library`) and a successful
+  bare `plan` now name the same first-run preflight and per-call cap that
+  #1212 already put on `algorithms run` / `demo --algorithm`: after `init`
+  and `doctor`, `plan spec.json --probe`, then `evolve spec.json --max-calls
+  <N>` (a placeholder on the demo, which has no user estimate yet). Bare
+  `plan` recommends `evolve --max-calls N` from its own
+  `estimate.agent_calls_upper_bound`, names `plan --probe` first when this
+  invocation did not already probe, and `--json` carries the same `next`
+  string. A refused probe still prints the repair plus `then: plan --probe`
+  (#1175 / #1093) (#1217).
+
+- `plan`'s `next:` line no longer raises a call cap the spec already declares: a
+  spec with `evolve.max_calls` is advised at `min(bound, declared)`, a spec with
+  `max_usd` + `usd_per_call` gets no `--max-calls` at all (also when it declares
+  both, since a flag would replace that dollar cap), and `--json.next` is the
+  same string. The `estimate.agent_calls_upper_bound` reading is unchanged
+  (#1219).
+
+- `show --diff` and `apply --dry-run` no longer advertise a tree leaf whose
+  intermediate path is already a regular file; the preview and the real
+  `apply` now name the blocking file (`cannot write <leaf>: '<path>' is a
+  file, not a directory`) instead of listing the leaf as `written` and then
+  failing the real write with `File exists` (#1221).
+
+- `show --diff` and `apply --dry-run` no longer advertise a tree leaf that is
+  already a directory, and `apply --from` no longer writes inside that
+  directory; the preview and the real `apply` now name the blocking path
+  (`cannot write <leaf>: '<leaf>' is a directory, not a file`) instead of
+  listing the leaf as `written` and then failing the real write with
+  `Is a directory`, or nesting a file at `<leaf>/<leaf>` (#1223).
+
+- `show --diff`, `apply --dry-run` and `apply` now refuse a tree leaf that is a
+  FIFO, a socket or a device instead of advertising it as `written`: the preview
+  and the write both name the blocking path (`cannot write <leaf>: '<leaf>' is a
+  named pipe`). `apply --no-backup` no longer blocks in `open(..., "w")` after
+  writing the leaves that sort before the blocking one, and `load_tree` refuses a
+  non-regular entry instead of blocking on it, so `show --diff` returns too
+  (#1225).
+
+- `show --diff` and `apply --dry-run` no longer advertise a tree write whose
+  backup directory cannot be created, and the real write no longer fails with the
+  backup's errno printed against a good destination; every surface now names the
+  blocking path (`cannot write <slot>: '<backup root>' is a file, not a
+  directory`) before anything is written (#1226).
+
+- Installed `/evolve` and `/algorithms run` slash commands (and the MCP
+  `algorithm_spec` description) now name the same first-run `plan --probe` /
+  `probe=true` preflight and `max_calls` / `--max-calls` cap as `SKILL.md`
+  and the CLI `next:` line, so a host following the command no longer starts
+  a first real run without them. Claude / Codex / OpenCode command files stay
+  byte-identical (#1228).
+
+- `apply` and its previews now refuse a link planted inside the destination — at
+  a tree leaf or on the way to one — with the writer's own rule instead of
+  advertising the write and then exiting on an uncaught `TreeError`: `show
+  --diff`, `apply --dry-run`, `apply`, `apply --from` and `apply --install-to`
+  name the same block. The rule is `filetree.dest_problem`, the one
+  `materialize` enforces, so the preview cannot drift from the write (#1230).
+
+- The README and Get started CLI quickstart, the host skill's Without-MCP
+  cheatsheet (and the rendered dsh copy), the plugin-quickstart command
+  block, and Grok Bot `HOST.md` now name the same first-run `plan --probe`
+  and `evolve --max-calls N` as the skill procedure and the CLI `next:`
+  line, so a copied first run is no longer missing the preflight or the
+  per-call cap (#1232).
+
+- Every job in `.github/workflows/*.yml` now declares a finite
+  `timeout-minutes` instead of inheriting GitHub's 360-minute default: docs
+  build/deploy 15/15, publish build/publish 15/15, publish-npm publish 15,
+  and tests test/otel-wire 45/15, each held above the slowest observed run
+  (`tests` test at 30m12s is why it gets 45, not 30). A hung Pages deploy or
+  OIDC exchange now fails in the hour it happens rather than holding a
+  runner for six, and the new `tests/test_workflow_job_timeouts.py` pins
+  both the invariant and the values (#1235).
+
+- `status`, `show`, `diagnose` and `cancel` now report
+  `cannot read run '<id>': …` when `status.json` is damaged or the wrong
+  shape, instead of raising `JSONDecodeError` / `TypeError` out of the MCP
+  server or as a CLI traceback; a missing `status.json` still says
+  `no status.json; not a run directory`. `resume` of a damaged run still
+  refuses with `ok: false` and the Ticket's `cannot be accounted` sentence
+  (#1236, #1082).
+
+- The last two first-run copy-paste blocks — the Path A skill-library recipe in
+  the artifact quickstart and the `archive_selection` recipe in the algorithm
+  decision tree — now name the same `plan --probe` preflight, and the quickstart
+  block names `evolve --max-calls N`, as `start.md`, the README and the CLI
+  `next:` line already do (#1237).
+
+- A run clamped to what an operator's Ticket has left now names
+  `AGENTDESCENT_MAX_CALLS` in its own `stop_detail`, instead of the bare
+  `cap N` that looked exactly like a caller who had asked for that number;
+  the same run with no caller cap names it too. The enforced number and the
+  `call_limit` payload do not change (#1241).
+
+- The socket-leaf row in `tests/test_apply_non_regular_leaf.py` now binds through
+  a short root when `tmp_path` rides on a long `TMPDIR`, so the row exercises the
+  product on every host instead of dying in `bind` with `AF_UNIX path too long` —
+  the test only, no product behaviour changed (#1245).
+
+- `apply --from` now refuses a source tree that holds a non-regular entry, naming
+  it (`'references/rules.md' is a named pipe`) instead of planning it as a file:
+  the comparison used to `open` a FIFO and block until a peer appeared, forever
+  when none did, and a socket or device failed unread. The `--to` side keeps its
+  old behaviour (#1246).
+
+- A registered `resume` clamped by the operator's Ticket ceiling now names that
+  ceiling in the resumed run's `stop_detail` (`max_calls (AGENTDESCENT_MAX_CALLS):
+  2 call(s) made, cap 2`) instead of the bare `max_calls: … cap 2` that
+  contradicted the reply's `source`. The marker is scoped to the run it was
+  applied to, so a descendant that inherits it cannot label a run of its own, and
+  a caller that names its own cap stays bare (#1247).
+
+- `show`, `show --diff`, `apply --dry-run` and `apply` now refuse a `text`
+  destination that is a named pipe, a socket or a device instead of blocking
+  forever in `open` while deciding `unchanged`, and `apply --from <file> --to
+  <path>` refuses the same destination with the same sentence. The four surfaces
+  name the kind (`'<path>' is a named pipe`) and exit 2 for `apply`, exit 0 with
+  that sentence in `apply_plan.error` for the previews (#1248).
+
+- `plan` and `algorithms run` on a `kind=text` spec now name the case `fixtures`
+  a text prompt never shows: the runner sends `{skill} + {prompt}` and has no
+  workspace, so a `skill_dir` `cases.jsonl` reused through the one-file hint
+  planned `ok` while the model could not read the CSV. The note names the
+  dropped files and the repair (inline the body, or reuse the prompt-inlined
+  cases from `agentdescent demo --kind text`), and the kind-mismatch hint no
+  longer stops at `--kind text` without saying that `fixtures` stay behind
+  (#1251).
+
+- `plan`'s `next:` line, `--json.next` and `warnings` now name the smallest of
+  the structural bound, the spec's declared cap and the operator ceiling, so a
+  2-call `AGENTDESCENT_MAX_CALLS` no longer advises `--max-calls 52` for a run
+  that stops after two calls; the warning reads
+  `AGENTDESCENT_MAX_CALLS=2 caps this run at 2 calls; the plan estimates 52`.
+  A spent Ticket makes the MCP `plan` tool refuse in `start`'s exact sentence
+  instead of reporting `ok: true` with `max_calls: 0`. The estimate, the
+  `call_limit` numbers and every stop reason are unchanged (#1252).
+
+- `docs/dsh-super-agent.md` cited the `mcp-agentdescent` row as
+  `cordis.patch.yml:8-26` on a page whose value is that its citations are the
+  verified part, while that file has 17 lines and the row is `:7-17`. The
+  citation now names the range that exists, and `tests/test_docs_citations.py`
+  fails when a `path:line` citation in `docs/` or `README.md` runs past the end
+  of its file or names a file that is not in this repository (#1259).
+
+- The dataset cache root is resolved at call time: `AGENTDESCENT_CACHE` names it
+  directly, `XDG_CACHE_HOME` puts it under `<XDG_CACHE_HOME>/agentdescent`, and
+  with neither set it stays `~/.cache/agentdescent`. A dataset-backed port or
+  bench run no longer dies with `OSError: [Errno 30] Read-only file system` on a
+  container or CI host whose home is read-only (#1261).
+  On a read-only-`$HOME` box, point `AGENTDESCENT_CACHE` at a scratch directory
+  rather than moving `HOME`: `HOME` also moves the Python user site, so the
+  interpreter can lose its installed packages, while `AGENTDESCENT_CACHE` moves
+  only the dataset cache.
+
+- The demo footer names the limit that stopped the run instead of reporting the
+  result as "lower than expected for the demo": a run halted by
+  `AGENTDESCENT_MAX_CALLS` (or another cap) now prints the recorded
+  `stop_detail`, and `demo --json` carries the same cause in `note` (#1270).
+
+- `examples.skill_evolution.download_bbh` and the ADAS hard-subset cache now
+  write through `dataloader.cache_path`, so they honor `AGENTDESCENT_CACHE` /
+  `XDG_CACHE_HOME` instead of always mkdir'ing under `~/.cache/agentdescent`
+  (#1273).
+
+- First-run `algorithms run` recipes on the host skill, the `/algorithms`
+  slash command (and its MCP `algorithm_spec` run branch), Grok Bot
+  `HOST.md`, the generated `docs/algorithms.md` cheatsheet, and the
+  plugin-quickstart refusal line now name `--model` and `--base-url`, in
+  the same shape the `demo --algorithm` footer already prints, so a copied
+  first look can plan instead of exiting on placeholders (#1275).
+
+- `source_fingerprint` now refuses an `ALGORITHMS` key that names no
+  `examples/<key>/` directory, instead of silently hashing nothing for
+  that port, and a test pins each `PROPOSAL_CALLS_PER_CANDIDATE` entry
+  to the policy's reservation (#1283).
+
+- The default `demo` footer (including `--kind skill_library` / `--kind text`
+  and the MCP `demo` `next` list), the first-run `init ./my-skill` blocks in
+  README, `docs/start.md`, and `docs/plugin-quickstart.md`, and the generated
+  `docs/algorithms.md` cheatsheet `init` line now name `--model` and
+  `--base-url`, in the same shape #1276 already put on `algorithms run`, so a
+  copied first run can plan instead of exiting on placeholders (#1287).
+
+- The Path A skill-library `init` recipes in `docs/quickstart-skill.md` and
+  `docs/algorithm-decision-tree.md` now name `--model` and `--base-url`, in the
+  same shape #1288 already put on the first-run `init ./my-skill` blocks, so a
+  copied `archive_selection` library run can plan instead of exiting on
+  placeholders (#1289).
+
+- The `demo --algorithm` refusal for a card that needs a real model, and the
+  kind-mismatch hint that retargets a text-only card at one file, now name
+  `--model` and `--base-url`, in the same shape #1276 already put on first-run
+  `algorithms run` recipes, so a copied refusal can plan instead of exiting
+  on placeholders (#1291).
+
+- `algorithms show` and MCP `describe_algorithm` now include a copyable
+  `algorithms run` recipe that names `--model` and `--base-url`, in the same
+  shape first-run recipes already use, so listing a card can plan instead of
+  leaving the Path A verb and the flags `plan` requires unstated (#1293).
+
+- A successful `init` now names `plan <spec> --probe` in `then:` and `--json`
+  `next`, the same preflight every other first-run surface already teaches.
+  When the written spec still has placeholders, that line names `--model` /
+  `--base-url` (or filling the placeholders) instead of a `plan` that would
+  exit 2 (#1295).
+
+- A successful MCP `algorithm_spec` now names `plan(spec, probe=true)` and
+  a capped `start` (`max_calls` from `estimate.agent_calls_upper_bound`, or
+  `<N>` when no bound is known) in `next`, instead of telling the host to
+  `start` unprobed and uncapped. A successful MCP `plan` without `probe`
+  returns a `next` in the same shape, matching the CLI `plan` next line.
+  A refused `plan(..., probe=true)` is still `ok: false` / `ready: false`
+  with a repair `next`. CLI `algorithms run --json` is unchanged (#1296).
+
+- When `algorithms run` writes a spec and `plan` refuses it, the human
+  `next:` line and `--json` `next` now name `plan <spec> --probe`, the same
+  preflight a successful run already teaches, instead of a bare `plan`.
+  The retry still does not recommend `evolve` (#1299).
+
+- When `algorithms run --probe` succeeds, the human `next:` line and
+  `--json` `next` now name only the capped `evolve`, the same advice
+  `plan --probe` already prints, instead of asking to probe again.
+  A refused probe and a flagless `algorithms run` are unchanged (#1301).
+
+- When MCP `plan(..., probe=true)` succeeds, `next` now names only the
+  capped `start` (`max_calls` from `estimate.agent_calls_upper_bound`, or
+  `<N>` when no bound is known), the same already-probed advice the CLI
+  `plan --probe` already prints, instead of leaving the host without a
+  `next`. A refused probe and a successful plan without `probe` are
+  unchanged (#1303).
+
+- When MCP `algorithm_spec` writes a spec that then fails to plan, `next`
+  now names a fix of the written spec and then `plan(..., probe=true)` in
+  tool language, instead of the CLI retry `agentdescent plan <path>
+  --probe`. A successful `algorithm_spec` next and the CLI
+  `algorithms run` failed-plan next are unchanged (#1305).
+
+- When MCP `demo` finishes a run, `next` now names Path A tools (`show`,
+  `apply` with `dry_run=true`, then `algorithm_spec`, or `list_algorithms`
+  then `algorithm_spec` when no card was named) instead of the CLI
+  `demo --json` list (`agentdescent show` / `algorithms run` / `init` /
+  `plan --probe` / `evolve`). A real-model-only card's refusal names
+  `algorithm_spec` and `describe_algorithm`, not `agentdescent algorithms
+  run`. The CLI `demo` next and live-model refusal are unchanged (#1307).
+
+- When MCP `plan(..., probe=true)` is refused for a provider-config or
+  generic error, `next` (and the failed row's `next`) now names `doctor`
+  and `plan` with `probe=true` instead of the CLI repair (`re-run plan
+  --probe`, `run \`agentdescent doctor\``). Subscription and quota
+  refusals stay on the shared tool-neutral sentences. The CLI
+  `plan --probe` next is unchanged (#1309).
+
+- When MCP `diagnose` returns `recommendations`, they now name Path A
+  tools (`show`, `apply` with `dry_run=true`, `resume`, `status`,
+  `doctor`, `plan`, `diagnose`) instead of the shared CLI verbs
+  (`agentdescent show`, `apply --dry-run`, `watch`, `doctor`). A
+  still-running run is followed with `status`, then `diagnose` when it
+  ends. The CLI `diagnose` recommendations are unchanged (#1311).
+
+- When MCP `describe_algorithm` or `list_algorithms` returns a card, `run`
+  now names `algorithm_spec` with the card's name, path placeholder, cases,
+  and model and base_url (never guessed), instead of the shared CLI recipe
+  (`agentdescent algorithms run … --model / --base-url`). The CLI
+  `algorithms show` recipe is unchanged (#1313).
+
+- When MCP `apply` or `show` returns a refusal (`error`, `apply_plan`, or
+  notes), the wording now names Path A fields (`to`, `from`, `install_to`)
+  and tools, instead of CLI flags (`--to FILE`) or
+  `agentdescent apply … --to …`. The CLI `apply` / `show` wording is
+  unchanged (#1315).
+
+- When MCP `plan`, `start`, `resume`, or `algorithm_spec` returns a
+  refusal in `error`, the wording now names Path A tools and fields
+  (`doctor`, `algorithm_spec` with `model` and `base_url`, `force=true`,
+  `kind`), instead of CLI verbs or flags (`see \`agentdescent doctor\``,
+  `pass --force`, `init` / `algorithms run` with `--model` /
+  `--base-url`, `pass --kind`). The CLI `plan` / `evolve` / `resume` /
+  `algorithms run` wording is unchanged (#1317).
+
+- When MCP `algorithm_spec` refuses because `model` / `base_url` are still
+  placeholders, `warnings`, `error`, and `next` now name Path A fields
+  (re-call `algorithm_spec` with `model` and `base_url`, never guess
+  those) instead of CLI flags (`re-run with \`--model\` / \`--base-url\``)
+  or attributing the placeholders to `init`. The CLI `algorithms run` /
+  `init` wording is unchanged (#1319).
+
+- When MCP `describe_algorithm` or `algorithm_spec` refuses an unknown
+  algorithm name or a kind mismatch, `error` now names Path A tools
+  (`list_algorithms`, and `algorithm_spec` with `kind=text` when a
+  one-file retry applies) instead of CLI `agentdescent algorithms list` /
+  `algorithms run` / `init` / `demo --kind`. `list_algorithms` `note`
+  filters with the `kind` field, not `--kind`. The CLI `algorithms show` /
+  `run` / `init` wording is unchanged (#1321).
+
+- When MCP `plan`, `start`, or `algorithm_spec` refuses a `kind=text`
+  directory target, or `algorithm_spec` / `demo` refuses a bad `kind` or
+  unknown demo card, `error` now names Path A fields (`kind`, `algorithm`)
+  and `list_algorithms` instead of CLI `--kind` / `--algorithm` /
+  `agentdescent algorithms list`. The CLI `plan` / `algorithms run` /
+  `demo` wording is unchanged (#1323).
+
+- When MCP `algorithm_spec` auto-picks a worker CLI or finds none on PATH,
+  `notes` and `warnings` now name Path A fields (`agent`, `doctor`, and
+  re-calling `algorithm_spec` with `agent`) instead of CLI `--agent` /
+  `agentdescent doctor`. The CLI `init` / `algorithms run` wording is
+  unchanged (#1325).
+
+- When the run store is empty, MCP `status` / `show` / `diagnose` / `apply` /
+  `cancel` / `resume` refusals for `latest` / `last` now name Path A tools
+  (`demo`, and `start` with a spec) instead of CLI `agentdescent demo` /
+  `agentdescent evolve`. The CLI wording is unchanged (#1327).
+
+- When MCP `algorithm_spec` finds an `openai_compatible` block whose provider
+  key is unset, `warnings` now name Path A tools and fields (`doctor`, and
+  re-calling `algorithm_spec` with `key_env`) instead of CLI `--key-env` /
+  `agentdescent doctor`. The CLI `init` / `algorithms run` wording is
+  unchanged (#1329).
+
+- When MCP `algorithm_spec` refuses an unknown, host-name, or kind-mismatched
+  `agent`, `error` now names Path A fields and tools (`agent`, `doctor`, and a
+  retry with `agent` / `model` / `key_env`) instead of CLI `--agent`,
+  `agentdescent doctor`, `--model`, or `--key-env`. The CLI `init` /
+  `algorithms run` wording is unchanged (#1331).
+
+- When MCP `plan` (and a successful `start`) return the #1251 dropped-fixtures
+  note, `notes` now name a Path A `demo` call with `algorithm` instead of CLI
+  `agentdescent demo --algorithm` / `--dir`. The CLI `plan` / `algorithms run`
+  wording is unchanged (#1333).
+
+- When MCP `status` (one run or the `runs` list), `show`, or `diagnose`
+  return stored run `notes` / `error` / `stop_detail` / `summary`, those
+  fields now name Path A tools (`demo` with `algorithm`, `doctor`) instead
+  of CLI `agentdescent demo --algorithm` / `--dir` or `agentdescent
+  doctor`. The CLI `status` / `show` / `diagnose` wording, and
+  `status.json` on disk, are unchanged (#1335).
+
+- MCP `demo` and `doctor` tool descriptions now name the payload fields
+  and the `home` argument in Path A tool language, not CLI
+  `agentdescent demo --json`, `agentdescent doctor`, `doctor --home`, or
+  `install --home`. CLI `demo --help` / `doctor --help` wording is
+  unchanged (#1337).
+
+- MCP `demo` `next` and a successful-demo `diagnose` no longer tell the
+  host to call `apply` with only `dry_run=true` when the temp demo fixture
+  is outside the default write allowlist; they name `to` under an allowed
+  root instead. A target inside the allowlist, and the CLI `demo` footer,
+  are unchanged (#1339).
+
+- MCP `describe_algorithm` and `algorithm_spec` tool descriptions now
+  name Path A tools and fields, not CLI `agentdescent algorithms show`,
+  `agentdescent algorithms run`, or `plan --probe`. CLI
+  `algorithms show` / `algorithms run` / `plan --help` wording is
+  unchanged (#1341).
+
+- MCP `plan` and `apply` tool descriptions now name Path A tools and
+  fields, not CLI `plan --probe` or `apply --from`. CLI `plan --help` /
+  `apply --help` wording is unchanged (#1343).
+
+- `status` and `show` now surface `usage.failures` when a run made failed
+  model calls, and `diagnose` classifies a `max_calls` stop whose every
+  call failed as `run-failed` with a `doctor` next step, not `unknown`
+  plus samples. A genuine budget stop after successful calls is unchanged
+  (#1345).
+
+## [0.11.0] — 2026-11-20
+
+### Added
+
+- Add an opt-in `ArtifactSearch` policy bundle that routes proposal generation
+    across configured models, screens duplicate candidates before held-out
+    evaluation, and feeds attributable measured gains back to the router.
+  - Preserve optional proposal identities through synchronous and asynchronous
+    evolution while keeping existing string proposers compatible.
+
+- `agentdescent plan --probe` and `agentdescent algorithms run … --probe` send one
+  minimal model call per model-backed agent and reflector before a run exists, so
+  an expired subscription, an exhausted quota, a wrong model name or a dead
+  endpoint is refused there with the same `SubscriptionInactive` /
+  `QuotaExhausted` / `ProviderConfigError` answer `evolve` would have given — and
+  without a `failed round 0/1` entry in the run store. Off by default: plain
+  `plan` still sends nothing (#1048).
+
+- An `otel-wire` CI leg installs the `[otel]` extra and exports one span and one
+  metric to a closed port on `127.0.0.1`, asserting a refused connection is logged
+  and contained rather than raised out of `export_run`. A test pins that
+  `export_span` copies `ExportedSpan.attributes` verbatim — it filters and invents
+  nothing — so the no-content guarantee is `export_run`'s and the caller's for
+  spans built by hand (#1083).
+
+  The leg also keeps the fail-fast row real where the extra is installed: the SDK
+  import is halted through the interpreter's own `sys.modules` marker instead of a
+  probe-and-skip, so construction still has to name the install line, and the
+  loopback endpoint rows assert the accepted endpoint on a stubbed seam rather than
+  building a live provider. `docs/metrics.md` now says credentials go in
+  `OTEL_EXPORTER_OTLP_HEADERS`, never in the URL (#1083).
+
+- MCP `plan` takes `probe: bool = False` and, when true, runs the same
+  preflight as `plan --probe`: one minimal call per model-backed agent, with the
+  rows under `probe` in the result. A refusal makes the plan `ok: false` and
+  points `next` at the repair action instead of `start`, so a host that follows
+  `next` no longer discovers an expired subscription only after the run exists.
+  The default is unchanged: plain `plan` still sends nothing and returns its old
+  key set. The shared host skill teaches the probe step, so every installed
+  host now asks for it on the first use of a model (#1094).
+
+- `plan` can now catch two wasteful runs before they are paid for. The opt-in
+  `--baseline-sample N` scores the seed artifact on the first N tasks (one agent
+  call per task, quoted before the first call) and a seed at or above
+  `--saturation` (default `0.90`) prints `no headroom` and withholds the paid
+  run's quote unless `--force` is passed; `--json` carries the result as
+  `baseline` and sets `ready: false`. A plain `plan` still sends nothing.
+  `plan` and the pilot report also say when the artifact holds one key (a
+  `SingleSlot` prompt, a one-file tree): worker proposals contradict on that key,
+  so extra workers buy best-of-N selection, not merging (#1113).
+
+- A Star History chart at the end of the README, so visitors can see the
+  repository's GitHub star growth over time (#1130).
+
+- Portable artifact snapshots capture a complete FileTree candidate
+  (editable files plus frozen context) and the ledger's existing
+  id/parent/root lineage, and can be re-scored on another compatible
+  dataset without further search (`agentdescent snapshot
+  export|show|eval|apply`, #1138).
+
+- A run-level call cap that holds before the call (`--max-calls`, `--max-usd`,
+  also `max_calls` / `max_usd` in a spec's `evolve` block) (#1166). Unlike
+  `max_calls` on `evolve()`, which is a round barrier and lets a four-worker round
+  overshoot, the guarded cap is charged before each model call: the call that
+  would cross the limit is not made, the round closes without a partial merge or a
+  traceback, and the run ends `done` with `stop_reason=budget` and a
+  `stop_detail` naming the limit and the observed value, in `status.json` and in
+  `agentdescent status`. `0` is a real limit (no calls); a negative or non-numeric
+  value is refused at validation with the field and the value named; with neither
+  flag set the run and `status.json` are unchanged. Offline, no new dependency.
+
+- `agentdescent.facade` is the versioned import surface for embedding the engine:
+  a curated `__all__` covering Path A and the durable `LoopKernel` path, with
+  `API_VERSION = "1"` and a promise that changes are additive within a version and
+  removals need a bump. `tests/test_facade.py` pins the list, so widening or
+  narrowing it is a deliberate edit rather than an accidental import; nothing
+  outside the list — including the package root's research exports — is covered
+  (#920).
+
+- An opt-in OpenTelemetry bridge (`agentdescent.otel_export`): `export_run()` writes
+  one span per round and one per decision, and re-publishes the `rsi_metrics`
+  families plus a round-reward histogram. It is off unless
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set, a host can inject any object with
+  `export_span`/`export_metric` (so tests need no collector), and the new optional
+  `agentdescent[otel]` extra is imported only when an `OtlpExporter` is
+  constructed — importing the package and running normally needs nothing new. No
+  prompts or responses are exported by default. An endpoint carrying
+  credentials is refused without the value being echoed, and plain
+  `http://` is accepted only for a literal loopback collector; a remote
+  collector needs TLS terminated in front of it (#923).
+
+- `agentdescent.ports` adds the `ArtifactStore` protocol and the
+  `FileArtifactStore` reference backend over a content-addressed directory tree;
+  an id, revision, parent or path that could leave the root is refused (#1026).
+
+- `agentdescent.ports` adds the `EvaluationProvider` protocol and the
+  `CsvEvaluationProvider` reference backend, so a split and the scorer a run
+  optimises can come from a database or an internal judge service instead of a
+  file; `oracle` and `judge` report `None` rather than a score they cannot measure
+  (#924).
+
+- `agentdescent.pilot` turns one evolution run into one report a user can defend:
+  the seed and the result are scored on the same disjoint test tasks, the paired
+  scores become `TrustEvidence`, and `promote()` returns `promote` / `defer` /
+  `reject` with the reasons, cost, manifest and next action. A test task that
+  raised is run-health evidence rather than a zero, an unchanged artifact reports
+  `noise_only`, a missing contamination check defers, and a contaminated dataset
+  rejects before any model call. `pilot_scores()` exposes the same decision seam
+  for a run that already happened elsewhere; the CLI and `apply` are separate
+  follow-ups (#937).
+
+- Falsification-gated lesson admission: `FalsificationAcceptance` fills the existing
+  `Policies(acceptance=...)` slot and decides a commit on per-task measurements
+  instead of held-out counts alone. A lesson commits only with a measured gain on the
+  target-transfer partition, no per-task regression on the archived partition, and no
+  verdict change on the falsification partition; each reject reason
+  (`no-target-transfer`, `archived-regression`, `falsification-moved`) names the
+  failing task ids. Probes are caller-supplied (`MergeContext.probes`), and when they
+  are unavailable the policy defers (`AcceptDecision(defer=True)`) rather than falling
+  back to the count-only gate; all three partitions are required, and an empty one is
+  refused at construction instead of deferring on every candidate. A deferral under a
+  category this build does not know reports `probes-unavailable` rather than raising
+  inside the merge thread. A committed lesson hands its review evidence
+  (`rule_id -> {precondition, behavior_change, expected_effect, verifier, trace_ids,
+  evidence_card_hash}`) to the shared provenance writer as
+  `AcceptDecision.provenance` (#938).
+
+- `VerifierAgreement.admission_report()` now measures the cross-prompt error
+  overlap of the accepted stratum: the share of audit prompts on which a commit
+  the verifier accepted is oracle-denied, reported as `repeat_overlap`, with
+  `high_universality` at half the prompts over three audited accepts. A high
+  overlap blocks the admit the mean gains would allow; an unmeasurable one (a
+  single prompt, or a thin sample) stays `None` and never reads as zero (#940).
+
+- Verifier admission on both strata: `VerifierAgreement(rejected_sample_rate=...)`
+  audits a sample of the commits it rejected, and `admission_report()` reports
+  precision on the accepted stratum with its bootstrap interval and
+  `rejection_accuracy_{lower,upper}`, the interval on the share of rejections that
+  were correct, so a verifier that rejects good work no longer scores 1.0 on
+  precision alone. A demote needs a bound already under 0.5 on a stratum with at
+  least three audited decisions, an admit needs both pessimistic bounds at 0.8, and
+  a thin sample defers. `require_verifier_admission=True` carries it on
+  `EnsembleReport.admission`: missing, incomplete or insufficient defers, `reject`
+  fails closed (#940).
+
+- Baseline noise calibration repeats the baseline and reports a `noise_floor`,
+  task/model/run variance decomposition, `gain_over_noise` and `distinguishable`;
+  a gain inside the floor is labelled "not distinguishable from noise" and is
+  never promotion evidence (#944).
+
+- A per-diff `Cost` block (calls, tokens, wall seconds, optional USD), the
+  `cost_efficiency` / `cost_status` reads, a `CostPolicy` acceptance wrapper that
+  refuses a quality gain whose cost efficiency regressed (and defers when cost is
+  required but unmeasured), a `cost_report` with cost per accepted diff and per
+  point of gain, and `PromotionRules(require_cost=True)` (#945). A report average
+  is `None` unless every decision measured the unit being divided -- a row priced
+  in tokens only cannot make the dollar figure look cheaper than the evidence.
+  This also fixes the API reference for the name it exports: `docs/api.md` was
+  generated from a flat short-name map, so `agentdescent.Cost` was shadowed by
+  `agentdescent.audit.scorecard.Cost` and the page documented a signature the
+  top-level import does not return. The generator now keys by `(module, name)` and
+  `agentdescent.cost` has its own section, so both types are documented.
+
+- `FailureStratifiedSampler` stratifies tasks by base failure signature, keeps
+  search/select/final sets disjoint, and reports stratum coverage, overlap and
+  transfer status so one dominant failure mode cannot take over the search set
+  (#946). It is exported from the package root, the transfer comparison keeps a
+  float floor so equal means report `holds`, and the pick refusal names the
+  supported wiring (`tasks=sampler.split().search`).
+
+- Memory operation telemetry: `memory.read` / `memory.write` / `memory.update` /
+  `memory.forget` spans with lesson provenance (precondition, evidence hash,
+  source trace ids, verifier, expected effect), plus a memory audit block on the
+  telemetry and experience reports that counts each operation, flags lessons
+  without provenance, and lists forgotten or rolled-back lessons with a reason and
+  attributable regressions (#947).
+
+- `HarnessIntegrity` checks a plugin/harness before/after snapshot before
+  promotion: guardrail enforcement-point order (policy before tool mediation),
+  permission and allow-rule state, the action set unless the diff declares exactly
+  that change, and the decision-path record for every enforced relationship.
+  `govern_harness_change(..., integrity=...)` rejects a broken composition before
+  the proof, approval and promotion seams, and the report names each broken
+  relationship with the state it observed (#949).
+
+- `reports/evidence/1042-ports-leaf-write-through.json` publishes the
+  leaf-write-through fix as a v1 evidence card — `code` and `reliability` cite
+  the merged sha, the guarded lines and the regression test, and the other ten
+  fields say `not reviewed` — with a test that keeps every published card
+  schema-valid (#951).
+
+- `python -m tools.evidence_card --check` validates the 12-field evidence card
+  schema v1 over the named `*.json` cards, and refuses a missing, unknown or blank
+  field by name; `not reviewed` is the explicit way to say a field has no evidence
+  (#1025).
+
+- Two evidence cards for headline results from `reports/` -- the audit's constant
+  rubric tying the judge at 0.836, and the 177-pair verifier bias with its 0.2203
+  resolution floor -- plus `reports/evidence/README.md`, which states that a new
+  claim needs a card, and tests pinning each card's number, its reproduction and
+  the rule itself (#951).
+
+- `docs/dsh-super-agent.md` and `scripts/verify-dsh-superagent.sh`: the zero-code
+  composition of AgentDescent with dsh-super-agent — the two Cordis rows in the
+  `superagent` profile, the skill-or-MCP fallback, the `plan → start → status →
+  show` worker loop with no auto-apply, write-dir and budget settings for a
+  worker, and a gated check that skips cleanly without a live host (#962).
+
+- A worker session (`AGENTDESCENT_NESTED=1`, set in every host worker the runner
+  spawns) can no longer start a nested run through the CLI: `agentdescent evolve`
+  refuses with exit 2 and `reason: nested-run` before it reads the spec or creates
+  a run, and `doctor` reports `nested_guard` instead of only a boolean. The MCP
+  `start` stub carries the same reason and sentence, so a host branches on one
+  contract. Offline, no new sandbox or auth layer (#963).
+
+- `scripts/dsh-superagent-run.sh` hands a long evolution run off a
+  dsh-superagent worker: it starts the run in a detached `tmux` session
+  (`setsid` fallback), writes `waiting.json` with the run id, round and run
+  directory, and returns at once, so a worker turn no longer holds its slot for
+  the length of the run (#964).
+
+### Changed
+
+- A product-surface refusal prints one `error: <message>` line — the same envelope
+  the `cannot write` writers use — instead of prefixing `SurfaceError:`, and the
+  `--json` `error` field drops the prefix too. Any other exception keeps its class
+  name (#1032).
+
+- `agentdescent governed-harness` accepts a caller-supplied `integrity` pair and
+  passes it to `govern_harness_change`, so a spec whose after-state reorders the
+  guardrail path, drops an allow rule, loses a decision record or changes the
+  action set without declaring it is rejected before proof, approval and
+  promotion instead of silently skipping the composition check (#1053).
+
+- `agentdescent apply` honours `AGENTDESCENT_SURFACE_WRITE_DIRS`: a destination,
+  a materialised tree or a `.bak-N` slot outside the allowlist is refused with
+  exit 2 before anything touches disk. Inside a host worker
+  (`AGENTDESCENT_NESTED=1`) the allowlist defaults to the run's cwd plus
+  `$AGENTDESCENT_HOME`; outside one it is only enforced when the variable is set,
+  so a terminal `apply --to <path>` behaves as before. `show --diff` still
+  renders and reports the refused target in `apply_plan` (#1082).
+
+- `docs/cost.md` and the `Cost.from_cards` / module docstrings now state what the
+  card fallback actually returns in-tree: no producer writes
+  `cost_tokens`/`cost_wallclock` onto an `EvidenceCard`, so `Cost.from_cards`
+  yields `Cost()` — unknown, not a free diff — and a caller that wants the gate to
+  price a diff passes `MergeContext.diff_cost = Cost.from_usage(usage)`. The page
+  also warns that `require_cost=True` defers every candidate on a run whose cards
+  carry no cost (#1085).
+
+- `agentdescent --help` now lists the first-run path (`demo`, `init`, `plan`,
+  `evolve`, `show`, `apply`, `doctor`, `status`) plus `mcp`, and every other verb
+  is grouped under a new `lab` subcommand (`agentdescent lab campaign …`); each
+  verb keeps its old top-level path, its arguments, its output and its exit code,
+  and the same declaration mounts both paths (#1112).
+
+- The README and documentation landing pages now lead with one first-run path,
+  and the docs navigation is grouped by getting started, hosts and plugins, and
+  algorithms, instead of one long mixed list (#1131).
+
+- The top-level `agentdescent --help` now ends with a short next-steps block
+  naming `agentdescent install <host>`, `agentdescent algorithms list` and
+  `agentdescent lab --help`, so the two verbs the first-run docs use are
+  discoverable on the first screen without reading the ~40 verbs under `lab`
+  (#1174). The listing, the usage line and `DEFAULT_SURFACE` are unchanged from
+  #1112, and no verb, argument, output or exit code changed.
+
+- The results and audit pages now point at evidence cards for their headline
+  claims: one card per claim under `reports/evidence/`, each answering all twelve
+  fields and writing `not reviewed` where nobody measured. Eight new cards cover
+  the one-call path, bringing your own agent, the efficiency rows, equal-budget
+  HotpotQA, the merge cost lever, judge bias across five workloads, ground-truth
+  repair, and the rule search's residual against the sigma floor. The directory
+  indexes them in `reports/evidence/README.md`, the two bench cards are recomputed
+  in CI from the committed runs, and the rest say on the card that their number
+  came from a live run — so the gap between "we measured it" and "you can check
+  it" is visible where the claim is (#951).
+
+### Fixed
+
+- `init` and `algorithms run` refuse a symlink planted at the destination — the
+  `--out` leaf, the `<stem>.opencode-providers.json` file, and the starter
+  directories a skill library is seeded into — instead of writing through it, so
+  the spec can no longer land outside the tree and no `.bak-N` copy holds a file
+  from outside it (#1008).
+
+- `agentdescent demo --algorithm evoskill` now says what it learned in one
+  readable line: each induced `SKILL.md` is named with its rule bullets instead
+  of a whole escaped file, and a seeded `rules.md` the run left unchanged is no
+  longer listed as learned (#1011).
+
+- `agentdescent skills` now treats the store leaf as a regular file: a directory,
+  device or FIFO named by `--store` is refused with `cannot read skill bank …: not
+  a regular file` instead of reporting `skills: 0`, and every write refuses a
+  symlink store before it creates anything, so `--apply` can no longer replace the
+  link and leave the link and its target disagreeing. A link to a file still
+  reads. `audit --apply` now prints `applied: false` when no status changed (it
+  used to echo the flag), which is a visible change to that output line.
+
+- `agentdescent demo --dir` now refuses a symlink planted at a fixture leaf or at
+  `spec.json` instead of following it: the run exits `2` with
+  `cannot write …: '<leaf>' is a symlink` before the first byte, so the demo's
+  bytes can no longer land outside `--dir` or overwrite the file the link points
+  at. The check is `filetree.dest_problem`, the same rule `init` (#1008) and the
+  tree writer (#977) use, and a link above `--dir` is still allowed (#1017).
+
+- The MCP `algorithm_spec` tool now refuses an `out` path outside the operator's
+  `AGENTDESCENT_SURFACE_WRITE_DIRS` allowlist instead of writing the spec there.
+  It was the only writing tool that skipped `_check_write`, so a host could name
+  any path on the server's filesystem; the default allowlist is unchanged (the
+  server's cwd and `$AGENTDESCENT_HOME`), and an allowed `out` plans as before
+  (#1018).
+
+- The product surfaces (`governed-harness`, `platform`, `capability`,
+  `meta-campaign`, `ops`, `tenant`, `traces`, `compile-skill`) and the MCP writers
+  now refuse a symlink planted at the output leaf — one `error: SurfaceError:
+  cannot write …: '<leaf>' is a symlink` line, exit 2, without touching the link
+  or its target — instead of silently replacing the operator's link with a
+  regular file (#1029).
+
+- The workspace registry, the consolidation archive (`archive`, `mark_exam`) and
+  the run store's atomic JSON writer refuse a symlink planted at their own file
+  instead of silently replacing it with a regular file: `cannot write <path>:
+  '<leaf>' is a symlink`, raised before any temporary exists, with the link and
+  its target's bytes untouched. A symlinked directory above the file still
+  works (#1030).
+
+- `plan` no longer warns that `n_workers` is "best-of-N selection" for
+  `algorithm: gepa`: its Pareto pool admits every surviving proposal, so the
+  "collapse to one candidate / name a `reflect` model" advice did not apply on
+  the aggregator_factory path (#1039).
+
+- `FileArtifactStore` no longer writes through a link planted at a leaf it
+  writes: `promote` refuses `<to>` before it reads or removes through it, and
+  `_commit` refuses `<name>.json` before staging, both as `ValueError: cannot
+  write <path>: '<leaf>' is a symlink`. The sidecar is now staged and renamed
+  over that leaf, so a hardlink at `<name>.json` is replaced instead of
+  truncating the inode it shares with bytes outside `root`. The link and those
+  bytes are untouched, and a symlinked directory above the store still works
+  (#1041).
+
+- `agentdescent capability init --demo` refuses a symlink planted at
+  `capability-traces.jsonl` or at `--out` before the first byte, instead of
+  following the link and destroying the file it points at; a link at `--out` no
+  longer leaves a half-written traces fixture behind (#1043).
+
+  The traces fixture is now staged in a temporary file and renamed into place, so
+  a hardlink at that leaf keeps the bytes it shares with the file outside, a link
+  planted between the guard and the write is never dereferenced, and a directory
+  at the leaf is refused with `cannot write <path>: not a file` instead of a raw
+  `IsADirectoryError`.
+
+- `FileArtifactStore` now refuses a regular file where a revision tree belongs and
+  a directory where its sidecar belongs with `ValueError` before anything is
+  written, instead of the raw `NotADirectoryError`/`IsADirectoryError` from the
+  rename; a refused sidecar no longer leaves the revision listed without one
+  (#1045).
+
+- `agentdescent capability init` writes the spec before the demo traces, so an
+  `--out` that is an existing directory fails at exit 2 without leaving a
+  `capability-traces.jsonl` in its parent. The staged traces are flushed and
+  `fsync`ed before the rename, and a `KeyboardInterrupt` while they are written
+  removes the temporary file instead of leaving a `.staging-*.jsonl` behind
+  (#1046).
+
+- `ExperienceStore.add` refuses a link planted at the `--store` leaf before the
+  first byte — a symlink, a hardlink and a dangling symlink each appended
+  wherever the link pointed — and refuses a leaf that is not a regular file,
+  with the sibling writers' `cannot write <path>: <problem>` shape (#1064).
+
+- Telemetry exports lose no more than credentials: a key is dropped when a whole
+  component of it names a credential, not when it merely contains the substring
+  `token` or `secret`. `tokens`, `max_tokens`, `input_tokens`, `output_tokens`,
+  `token_count`, `tokens_in`, `budget_tokens`, `secret_free` and
+  `secrets_scanned` are written again (the cost and budget counters among them),
+  while `api_key`, `apikey`, `access_key`, `client_secret`, `private_key`,
+  `password`, `authorization`, `credential` and the `*_token` spellings still
+  drop (#1070).
+
+- A detached run no longer inherits the worker's own session: `runstore.launch`
+  drops the host-session markers it lists, except the four host config roots it
+  keeps (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`, `XDG_CONFIG_HOME`), before
+  it starts the grandchild, so the host worker's session identity and MCP server
+  configuration stay with the host while the credentials and `PATH` the run needs
+  still pass through (#1082). The marker list is `SESSION_MARKERS` (`DSH_*`,
+  `CLAUDE*`, `CODEX*`, `MCP_*`, the OpenCode config carriers and
+  `XDG_CONFIG_HOME`), the one the candidate worker already dropped
+  (`agentdescent.agents.worker_env`); it used to be a second, shorter copy, and
+  five of its eleven entries crossed the scrub. Those four roots name
+  configuration rather than session, and the run resolves a host's real home from
+  them (#1082).
+
+- Trust evidence now names the actual reason a gain is refused as noise: too few
+  baseline repeats to bound a floor, a gain inside the floor (printed as a band
+  around the baseline mean rather than an absolute interval against a delta), or
+  a gain below `min_effect`. `gain_over_noise` is `0.0` when the floor is
+  undefined instead of a ratio over an epsilon (#1089).
+
+- `trust_evidence` now explains a refused gain that is zero or negative as "the
+  candidate did not improve on the baseline" instead of blaming the noise floor,
+  and the note's docstring lists all four causes in code order (#1091).
+
+- A resumed run continues its ledger's round numbering instead of restarting at
+  `0`, and `status.best_reward` no longer rewinds below a reward the run's own
+  history still holds. `execute()` passes one past the last recorded round as the
+  new `round_base` and seeds the best from the existing rows; a checkpoint further
+  ahead than the ledger still wins, and an empty ledger still starts at `0`
+  (#1092).
+
+- A failed `plan --probe` or `algorithms run --probe` no longer ends with
+  `next: agentdescent evolve`. The last line (and the JSON `next`) is the
+  repair action, `--json` sets `ready: false` while leaving `ok` about the
+  plan itself, and a successful or omitted probe is unchanged (#1093).
+
+- `_is_secret_key` no longer lets a credential through when it arrives as one
+  word: `PGPASSWORD`, `s3secretkey` and `AWSSecretAccessKey` are matched by
+  whole-word suffix on a single-component key, and the adjacent-pair lookup
+  tolerates one plural `s`, so `client_secrets` and `api_keys` are dropped too.
+  The plural spellings (`passwords`, `pgpasswords`, `db_secrets`) match in the
+  last position or as a whole component. The `#1070` counters (`tokens`,
+  `max_tokens`, `secrets_scanned`) still survive, and `auth` stays a recorded
+  non-goal (#1095).
+
+- The handoff wrapper no longer reports a run that never started as a successful
+  handoff: when the wait window closes with the child gone and no new
+  `status.json` where the wrapper can see it, it writes `waiting.json` with
+  `status: failed` and `state: exited`, and exits nonzero with the child's own
+  reason left in `worker.log`. A child that is still running and has not written
+  its status yet is unchanged: `waiting`, `found: false`, exit 0. A store the
+  caller owns as the run directory is still reported from its own rewritten
+  `status.json`. The verdict reads the store again after the liveness probe, so a
+  status written while the probe ran is still this handoff's. The page says all
+  three (#1096).
+
+- The env-scrub note no longer says it drops "every" session marker and then keeps
+  some of them: `docs/dsh-super-agent.md` and the #1082 release note now name the
+  four host config roots (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DSH_HOME`,
+  `XDG_CONFIG_HOME`) as an exception to the marker list before that list appears,
+  so the first clause cannot be read as dropping them (#1098).
+
+- `manifest.redact` now matches every credential spelling `rsi_telemetry` does:
+  `PGPASSWORD`, `s3secretkey`, `client_secrets` and the other one-word or plural
+  forms are redacted before hashing and before a manifest or trajectory record is
+  written, instead of being stored and hashed in clear. The manifest predicate
+  keeps its own rules (`bearer`, and the `*_key` suffix that `sort_key` relies on)
+  and delegates the rest, so a key redacted before still is. Records whose
+  `model_config` or `extra` carried one of the newly matched spellings get a new
+  `model_hash` / `spec_hash`, so `verify_manifest` reports those inputs as changed
+  for them: that is the fix redacting what it used to leak, not a bug (#1100).
+
+- The `scripts/dsh-superagent-run.sh` handoff no longer reports an earlier run that
+  is still going. The launch epoch is taken with the `status.json` snapshot, and a
+  changed file is only reported when its `started` is numeric and no older than
+  that epoch, so a handoff into a reused store names its own run — or
+  `found: false` — instead of the earlier run, whose `run_id` the page's read-back
+  would then have polled (#1101).
+
+- `algorithms run` no longer prints the `--rounds 1 --workers 1` quick-trial hint
+  after a refused `--probe`: with the kind's default rounds and workers the hint
+  used to land below `next: renew the subscription …`, so the last line on screen
+  answered a question the refusal had already answered. The hint still prints
+  after a passing probe and when no probe runs, and every other line of the
+  refusal is unchanged (#1106).
+
+- The MCP `demo` tool description no longer says evoskill needs a real model:
+  it lists the same offline cards as `agentdescent demo --help` (including
+  evoskill, which defaults to the `skill_library` fixture) and accepts
+  `kind` `skill_library` (#1107).
+
+- `algorithm_spec` no longer defaults its starter spec to a path beside the
+  user's target, which the default write allowlist refused: an omitted `out` now
+  writes `agentdescent.<name>.spec.json` under `$AGENTDESCENT_HOME` (or the first
+  explicitly allowed root), so the shortest documented path plans on an untouched
+  install. The tool description and the shared `SKILL.md` say so, and a refused
+  explicit `out` names the allowed roots and an `out` that works (#1108).
+
+- `apply` into a tree target that no longer exists now says so: the plan carries
+  `"created": true` and a real run prints `created <dest> from run <id>; nothing
+  was restored and no backup was taken` once on stderr, instead of a
+  `written`/`backup: []` plan that read like an ordinary in-place update. An
+  in-place apply keeps `"created": false` and prints no line; so does a no-op one,
+  because an empty artifact into a missing target writes nothing and must not
+  claim a recreate. The dry run reports the flag without the line, since it
+  creates nothing. The flag is emitted for the tree path only: a text `--to` plan
+  is unchanged and carries no `created` key (#1118).
+
+- `traces digest --events FILE` now reads a wrapped `{"events": [...]}` object
+  (compact or pretty-printed) as the same digest as a JSON array, instead of
+  reporting a clean bill or exiting 2 (#1119).
+
+- The GitHub publisher page now documents fast-forward-only proposal branch
+  updates: a second publish of a `behind` or `diverged` branch is refused with
+  `refusing to rewrite it` instead of promising a force update (#1120).
+
+- `algorithm_spec` no longer writes its default starter spec inside a directory
+  target: when the only allowed write roots are the target itself or below it,
+  the call returns `ok: false` naming the target and
+  AGENTDESCENT_SURFACE_WRITE_DIRS instead of
+  dropping `agentdescent.<name>.spec.json` into the user's directory; a usable
+  root outside the target is still preferred, and the description no longer
+  claims `$AGENTDESCENT_HOME` when that home is the target (#1122).
+
+- A text-kind `apply <run> --to <fresh>/rule.md` now creates the missing parent
+  directory before writing, so the dry run it had already reported green is true:
+  the real run exits 0 and the file lands at that path. A genuinely unwritable
+  `--to` still exits 2 with the single `error: cannot write …` line (#1124).
+
+- The cost page no longer says `agentdescent/pilot.py` is absent: the module shipped
+  in #1121, its `PilotReport` carries the run's cost mapping, and `CostReport`
+  stays the cost-only surface that page describes (#1132).
+
+- `pilot` no longer reports the seed-0 artifact next to scores pooled
+  across every seed. A single artifact is reported only when every seed
+  produced it; otherwise the report summarizes per seed (#1137).
+
+- A promoting multi-seed pilot report no longer tells the reader to "review the
+  artifact diff" or "apply it" when the seeds produced different artifacts and the
+  report names none. The steps point at `run.per_seed` and ask for one seed's
+  artifact to be chosen, reviewed and applied as an explicit step; the single-seed
+  and agreeing-seed reports keep their current text (#1141).
+
+- `demo --algorithm NAME` no longer ends with `evolve agentdescent.NAME.spec.json`.
+  That file does not exist until `algorithms run` writes it, so following the
+  footer (or `--json` / MCP `next`) failed with exit 2. The footer still points
+  at `algorithms run NAME ...`, which plans and then prints `evolve` with the
+  absolute path it just wrote (#1145).
+
+- The first-screen demo transcripts (`README.md`, `docs/start.md`,
+  `docs/plugin-quickstart.md`, `docs/testing-guide.md`) now show the seed baseline
+  the CLI prints, `held-out reward: 0.000 -> 1.000`, instead of a bare `1.000`, and
+  a docs guard keeps those four blocks on the command's output (#1146).
+
+- `snapshot apply` on a text snapshot now writes the rendered prompt to the file named by `--to`, with the same backup, no-op, and parent-creation rules as `apply --from`. It previously materialised the strategy's internal rule store (hash-named files) into a directory, and an empty-rules snapshot reported a no-op instead of writing the seed prompt. A directory `--to` is refused. Tree-kind snapshots are unchanged (#1149).
+
+- A snapshot's `artifact_id` is validated as one path-safe component when the
+  snapshot is built, and both staging writes (`snapshot eval`, `snapshot apply`)
+  stage under a fixed name inside their temp directory instead of deriving a
+  path from the id: applying or scoring a snapshot JSON received from someone
+  else can no longer make the staging write land outside that temp directory.
+  A malformed id is reported as a clean CLI error (exit 2), not a traceback
+  (#1150).
+
+- The snapshot re-evaluation examples now use `dest.json`, which `load_spec`
+  can read, instead of `dest.yaml` (#1154).
+
+- `plan --baseline-sample` now keeps the plan envelope when seed scoring fails
+  on a provider, subscription, or endpoint error: exit 1 (not 2), `--json`
+  writes `ok: true`, `ready: false`, a `baseline` object with the failure, and
+  a `next` repair step (the same wording `plan --probe` already uses), and the
+  human form keeps the plan plus `next:` / `then:`. Input errors such as
+  `--baseline-sample 0` still exit 2. No run-store entry is written (#1155).
+
+- `plan --baseline-sample` now quotes the number of tasks the sample can
+  actually score, not the requested N: a 4-task spec asked for 50 is priced
+  at 4 calls, and that count matches `baseline.sample`. A request below the
+  task count is unchanged (#1157).
+
+- A claim no longer expires under a pull request that links its issue with
+  `Refs #N` or `Part of #N`: the controller now reads those references when it
+  decides whether the claim's TTL is still fed by a push, while only closing
+  keywords still make a PR an agent PR (#1161).
+
+- `snapshot eval` of a `skill_dir` snapshot now exposes the candidate under
+  the snapshot's `artifact_id` in the destination layout (for example
+  `.claude/skills/csv-total/`), so a demo export re-evaluated with `--spec`
+  scores the learned skill instead of 0 because the dest agent looked under
+  `.claude/skills/artifact/` (#1164).
+
+- `agentdescent lab --help` and the usage line on a `lab` argparse error no
+  longer list the internal `run` worker in the `{...}` metavar; the verb stays
+  reachable as `lab run` (#1171).
+
+- `export_metric()` sent histograms through the counter's `add`, so the first real
+  export of an `agentdescent_rsi_round_reward` raised `AttributeError` out of
+  `export_run`. Histograms now call the SDK's `Histogram.record()`, and the fake
+  SDK gives each instrument kind only its own method, so the same mistake fails in
+  the offline suite instead of on a host's first run (#923).
+
+- The review gate now orders comments and reviews together by time and lets the
+  newest report at a tip decide, so a same-tip follow-up with no `Verdict:` line
+  (a withdrawal, an added requirement, an open question) voids an earlier PASS
+  there instead of leaving it counting. A report that names another tip is still
+  judged against that tip, a newer PASS still counts, and the `Ran:` / `Not run:`
+  handling for the winning PASS is unchanged (#928).
+
+### Security
+
+- Span values are redacted at the boundary that carries them out of the process:
+  `set_attribute`, `add_event`, a span's initial `attributes`, a directly
+  constructed `TelemetrySpan`, a `MemoryOperation.to_span_attributes()` and the
+  `exception` event's message now pass through the same key/value filter, so a
+  credential in a precondition, verifier, event detail or raised error is written
+  as `[redacted]` (#1063).
+
+- The handoff wrapper no longer builds its launch command as a shell string: the
+  log path and the run's command reach `tmux`/`setsid` as arguments, so a `--store`
+  containing `'`, `;`, `$` or a space is used literally instead of closing the
+  quote and running the rest of the path as shell words outside the worker's
+  process group (#1109).
+
+- `agentdescent mcp --transport streamable-http` can now require an
+  `Authorization: Bearer` header (`--http-token-env NAME`, with the token read
+  from the environment and never from the command line). A request without it is
+  answered 401 before an MCP session is created, so a leaked tunnel URL no longer
+  reaches `apply` or `start`; `--allow-remote` is refused without a token (#912).
+
 ## [0.10.0] — 2026-11-13
 
 ### Added
@@ -7639,7 +9130,11 @@ First public release on PyPI as **`agentdescent`**.
   discrete-space `Aggregator`, staleness policies, DP/TP/PP parallelism, layered
   governance, and the provider-agnostic `agentdescent.agents` completion layer.
 
-[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.1...v0.13.0
+[0.12.1]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.12.0...v0.12.1
+[0.12.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ThinkFlowLab/agentdescent/compare/v0.7.0...v0.8.0

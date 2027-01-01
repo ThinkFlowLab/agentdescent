@@ -10,10 +10,10 @@ until step 4.
 
 ## 1. Install
 
-Install **0.10.0** from PyPI with its MCP extra:
+Install **0.13.0** from PyPI with its MCP extra:
 
 ```bash
-pip install "agentdescent[mcp]>=0.10.0"
+pip install "agentdescent[mcp]>=0.13.0"
 ```
 
 Or, from a source checkout:
@@ -118,7 +118,7 @@ after the command returns.
 Pass `--algorithm archive_selection` to watch a named algorithm (from
 `agentdescent algorithms list`) run the same offline example end to end. Only
 algorithms that work against the offline agent are accepted; any other name is
-refused with the `agentdescent algorithms run NAME <path> <cases.jsonl>` command
+refused with the `agentdescent algorithms run NAME <path> <cases.jsonl> --model <model> [--base-url <url>]` command
 that runs it for real with your model.
 
 ## 3. Put it in your agent
@@ -217,12 +217,12 @@ Three things change from the demo: your directory, your cases, and a real agent
 instead of the offline one.
 
 ```bash
-agentdescent init ./my-skill --data cases.jsonl --out spec.json
+agentdescent init ./my-skill --data cases.jsonl --out spec.json --model <model> [--base-url <url>]
 agentdescent plan spec.json          # validates and prices it; runs nothing
 agentdescent plan spec.json --probe  # + one minimal call per model, so a dead
                                      #   key/endpoint/model/subscription is
                                      #   refused here, before any run exists
-agentdescent evolve spec.json --detach
+agentdescent evolve spec.json --max-calls N --detach  # N from the plan's upper bound
 agentdescent status
 ```
 
@@ -234,6 +234,16 @@ no worker CLI installed it writes `claude_code` as a placeholder and warns;
 the `host` CLI is checked on its own: it comes from the plugin's format (a
 `.claude-plugin/` tree needs `claude`), so an installed `agent` does not make
 a missing host pass, and `plan`, `evolve` and MCP `start` refuse it by name.
+`init`, `algorithms run` and MCP `algorithm_spec` read that format from the
+directory: `.claude-plugin/` is `claude_code` (or `codex` when the package is
+inside Codex's plugin directory, `$CODEX_HOME/plugins/` or
+`~/.codex/plugins/`, where `codex plugin add` installs the same package;
+#1437), `cordis.patch.yml` or a
+`package.json` with a `dsh` key is `dsh`, `config.toml` or `.codex/` is
+`codex`, and `opencode.json` / `opencode.jsonc`, `.opencode/` or a singular
+`skill/` directory is `opencode`. With no marker the spec keeps `"host": "dsh"`;
+when there is no marker, or markers of more than one host, a warning names the
+`host` field to set (#1414).
 
 The reflector (the model that proposes each edit) is an `openai_compatible`
 call, and `init` never guesses its model or endpoint: it writes `<your-model>`
@@ -281,9 +291,16 @@ Two habits worth keeping from the first run:
   wrong model name or a dead endpoint is refused before a run store entry is
   written. If the probe fails, the last line is the repair action (not
   `next: agentdescent evolve`); `then:` is `plan <spec> --probe` to re-test,
-  and `--json` sets `ready: false` while leaving `ok` about the plan itself.
+  and `--json` sets `ok: false` and `ready: false` -- the MCP `plan` tool
+  prints the same pair, so one check works on both surfaces.
   CLI agents are reported as `probe: … skipped (cli agent)` because one
   call would cost a whole session.
+* `--max-calls N` on that same first run (`--max-usd` beside `--usd-per-call`
+  when a price is known; MCP `plan` / `start` take `max_calls` / `max_usd`).
+  This one holds **per call**: the call that would cross the number is never
+  made, so the first round cannot outspend it. Start at the plan's
+  `agent_calls_upper_bound`, or smaller for a trial. `--budget` below is the
+  weaker bound, not a replacement.
 * `--budget 5 --usd-per-call 0.02` on the first real run. A dollar budget
   needs a per-call price (the engine counts calls; a tool-using agent's price
   is not known in advance). The run stops **between rounds** once

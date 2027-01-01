@@ -33,13 +33,14 @@ import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace as _replace
 from typing import (
-    Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple,
-    runtime_checkable,
+    TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Protocol,
+    Sequence, Tuple, runtime_checkable,
 )
 
 from .agents import Completion, Usage, claude
@@ -60,7 +61,14 @@ from .sampling import RoundRobin, TaskSampler
 from .selection import SingleHead
 from .scheduler import AuditScheduler
 from .staleness import StalenessPolicy
-from .budget import BudgetGovernor, CallBudget
+from .budget import BudgetGovernor, BudgetStop, CallBudget
+
+if TYPE_CHECKING:  # annotations only: no runtime import, no cycle risk
+    from .budget import CallLimit
+    from .evolve_settings import BudgetSettings, ObservabilitySettings, RuntimeSettings
+    from .evolvable import VersionVector
+    from .parallel import ParallelStrategy
+    from .trajectory import TrajectoryStore
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +681,8 @@ class _Runtime:
                     return value
                 except ContractError:
                     raise            # a caller bug: retrying cannot help
+                except BudgetStop:
+                    raise            # a budget refusal: retrying cannot help either
                 except Exception:  # noqa: BLE001 - a backend transient
                     if attempt == self.ATTEMPTS - 1:
                         raise
@@ -1098,7 +1108,7 @@ def _spec_for(engine: "_Engine", artifact, task: Task,
         sandbox=engine.sandbox_spec or SandboxSpec())
 
 
-def _rollout_failure(outcome) -> BaseException:
+def _rollout_failure(outcome, limit=None) -> BaseException:
     """Turn a reported failure back into the exception the round body expects.
 
     The executor reports rather than raises, because one bad rollout is evidence
@@ -1106,6 +1116,13 @@ def _rollout_failure(outcome) -> BaseException:
     is written against exceptions -- and it distinguishes a caller's broken
     contract, which must stop the run, from a backend transient, which must not.
     That distinction is carried in `Result.kind`, so it survives the trip."""
+    if outcome.kind == "budget" and limit is not None:
+        # A cap refused the call inside this rollout (#1166). The refusal the
+        # limit recorded is re-raised as itself, so the round closes `done`
+        # with a named budget stop and the numbers it observed.
+        stop = limit.stop
+        if stop is not None:
+            return stop
     if outcome.kind == "caller":
         return ProposalContractError(outcome.error or "contract violation")
     return RuntimeError(outcome.error or "rollout failed")
@@ -1570,9 +1587,133 @@ def _file_tree_backup_path(dest: str) -> str:
     return os.path.join(base, f"bak-{n}")
 
 
+def _refuse_blocked_parent(dest: str) -> None:
+    """Refuse a destination whose nearest existing ancestor is not a directory (#1208).
+
+    ``apply`` creates a missing parent only after the plan is returned: the text
+    branch and ``--from`` call ``os.makedirs`` just before ``open``, and a tree
+    goes through ``filetree.materialize``. ``show --diff`` and ``apply
+    --dry-run`` therefore never reached the step that fails, and the real write
+    reported ``cannot write <dest>: File exists`` -- the parent's errno printed
+    against a destination that never existed. Name the blocker instead.
+
+    Walking up to the nearest *existing* ancestor, not just the immediate
+    parent, is what makes ``--to blocker/a/b/rule.md`` fail like
+    ``--to blocker/rule.md``. Called from ``_check_apply_paths`` on ``dest``
+    and every path in ``written`` (tree children included, #1221) so every
+    surface that plans (``show`` text, ``apply`` text, ``--from``,
+    ``--install-to`` and the tree writer) refuses before anything is created.
+    The inverse -- a directory already sitting at a written leaf -- is
+    ``_refuse_blocked_leaf`` (#1223).
+    """
+    parent = os.path.dirname(dest.rstrip(os.sep)) or os.curdir
+    cur = parent
+    while not os.path.lexists(cur):
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            cur = os.curdir
+            break
+        cur = nxt
+    if os.path.lexists(cur) and not os.path.isdir(cur):
+        from . import runstore  # runstore imports this module at import time
+
+        raise runstore.RunStoreError(
+            f"cannot write {dest}: {cur!r} is a file, not a directory")
+
+
+def _refuse_blocked_leaf(path: str) -> None:
+    """Refuse a write whose leaf already exists as anything but a regular file.
+
+    ``_refuse_blocked_parent`` catches a regular file sitting on an intermediate
+    path. The inverse is a directory sitting where the artifact wants a file
+    (#1223): ``dest`` is valid, ``dest/alpha`` is a directory, and the tree
+    writes ``alpha``. ``show --diff`` and ``apply --dry-run`` then advertised
+    the leaf as ``written`` while the real ``apply`` died at ``open`` with
+    ``cannot write <dest>: Is a directory`` -- the tree root, not the blocking
+    leaf. ``apply --from`` was worse: ``shutil.copy2`` nested the bytes at
+    ``dest/alpha/alpha`` and reported success.
+
+    The same test one object type over is a FIFO, a socket or a device (#1225):
+    the previews planned the write, the backup copy died inside ``shutil``, and
+    ``apply --no-backup`` blocked forever in ``open(..., "w")`` after rewriting
+    the leaves that sort before it. ``os.lstat`` + ``S_ISREG`` covers all of
+    them, and the suffix names the kind the caller has to remove.
+
+    Called from ``_check_apply_paths`` on every path in ``written`` (not on
+    ``dest`` itself: a tree root *is* a directory). A symlink at the leaf is
+    ``_refuse_link_in_dest``'s job: this helper skips one, so the refusal
+    cannot pre-empt that rule.
+    """
+    if not os.path.lexists(path) or os.path.islink(path):
+        return
+    from . import runstore  # runstore imports this module at import time
+
+    if os.path.isdir(path):
+        raise runstore.RunStoreError(
+            f"cannot write {path}: {path!r} is a directory, not a file")
+    mode = os.lstat(path).st_mode
+    if stat.S_ISREG(mode):
+        return
+    from .filetree import _entry_kind
+
+    raise runstore.RunStoreError(
+        f"cannot write {path}: {path!r} is {_entry_kind(mode)}")
+
+
+def _refuse_link_in_dest(dest: str, path: str) -> None:
+    """Refuse a produced path a link in the destination would redirect (#1230).
+
+    ``_refuse_blocked_parent`` treats a link to a directory as a directory and
+    ``_refuse_blocked_leaf`` deliberately skips links, so a link planted inside
+    the tree was the one leaf of this walk the preview did not see: ``show
+    --diff`` and ``apply --dry-run`` advertised ``written`` while
+    ``materialize`` refused at write time with a ``TreeError`` -- an uncaught
+    traceback, not the exit-2 JSON refusal the other leaves return.
+
+    The rule is ``filetree.dest_problem``, the one ``materialize`` enforces, so
+    the two cannot drift. A text artifact passes ``[dest]`` here and its link
+    refusals run before this funnel; ``path == dest`` is therefore skipped.
+    """
+    if os.path.abspath(path) == os.path.abspath(dest):
+        return
+    from .filetree import dest_problem
+
+    problem = dest_problem(dest, path)
+    if problem is not None:
+        from . import runstore  # runstore imports this module at import time
+
+        raise runstore.RunStoreError(f"cannot write {path}: {problem}")
+
+
 def _check_apply_paths(dest: str, written: Sequence[str], backup: Optional[str],
                        check_write: Optional[Callable[[str, str], Any]]) -> None:
-    """Check the selected write set before any artifact or backup is changed."""
+    """Check the selected write set before any artifact or backup is changed.
+
+    The blocked-parent, blocked-leaf and destination-link refusals run before
+    the operator allowlist guard: they are a property of the filesystem, not of
+    who is writing, so ``show`` and ``--dry-run`` see them even when
+    ``AGENTDESCENT_SURFACE_WRITE_DIRS`` is unset. The helper covers ``dest``
+    and every path in ``written`` (tree children included): a regular file
+    sitting at an intermediate path blocks a leaf the same way a file sitting
+    at the destination's parent does (#1221, #1208), a directory already
+    sitting at a written leaf is refused the other way around (#1223), and a
+    link at a leaf or on the way to one is refused by the writer's own rule
+    (#1230).
+
+    The backup slot is on that list because it is a path the walk writes and
+    it is not always beside ``dest``: a text artifact's ``.bak-N`` is, but a
+    tree's copy lives under ``$AGENTDESCENT_HOME/backups`` (#758), so a file
+    sitting at that root passed both previews and then failed the real write
+    with the errno of the *backup* printed against ``dest`` -- a destination
+    that is a perfectly good directory (#1226).
+    """
+    _refuse_blocked_parent(dest)
+    for path in written:
+        _refuse_blocked_parent(path)
+        _refuse_blocked_leaf(path)
+        _refuse_link_in_dest(dest, path)
+    if backup is not None:
+        _refuse_blocked_parent(backup)
     if check_write is not None:
         check_write(dest, "to")
         for path in written:
@@ -1956,7 +2097,12 @@ class EvolutionResult:
                       "prompt_tokens": self.usage.prompt_tokens,
                       "completion_tokens": self.usage.completion_tokens,
                       "seconds": self.usage.seconds,
-                      "failures": self.usage.failures},
+                      "failures": self.usage.failures,
+                      # Additive: the part of the bill that came from failed
+                      # calls whose provider reported usage. Not a required
+                      # key for readers; absent in older payloads.
+                      "failed_usage_attempts": self.usage.failed_usage_attempts,
+                      "failed_usage_tokens": self.usage.failed_usage_tokens},
             "wallclock": self.wallclock,
             "rollouts": self.rollouts,
             "rollout_seconds": self.rollout_seconds,
@@ -2563,7 +2709,8 @@ def _build_engine(tasks, reward, *, agent, run, propose, strategy, initial_state
                   contract: Optional[Contract] = None,
                   extra_artifacts: Optional[Dict[str, "EvolvingArtifact"]] = None,
                   population_islands: int = 0,
-                  test_frac: float = 0.0) -> _Engine:
+                  test_frac: float = 0.0,
+                  call_limit: Optional[Any] = None) -> _Engine:
     """Wire the ledger, runtime, verifier and aggregator (shared by
     :func:`evolve` and :func:`~agentdescent.async_evolve.async_evolve`)."""
     import tempfile
@@ -2692,8 +2839,8 @@ def _build_engine(tasks, reward, *, agent, run, propose, strategy, initial_state
     if usage is None:
         usage = getattr(agent, "usage", None)
     meter = Meter(usage=usage) if usage is not None else Meter()
-    run, propose = (measured(run, meter, phase="run"),
-                    measured(propose, meter, phase="propose"))
+    run, propose = (measured(run, meter, phase="run", guard=call_limit),
+                    measured(propose, meter, phase="propose", guard=call_limit))
 
     cache = (policies_bundle.eval_cache if policies_bundle is not None
              and policies_bundle.eval_cache is not None else MemoryCache(meter))
@@ -3140,6 +3287,10 @@ def _score_seed_held_out(artifact: "EvolvingArtifact", held_out: Sequence) -> Op
         return float(artifact.score(held_out))
     except ContractError:
         raise
+    except BudgetStop:
+        # Not a diagnostic failure: the call was refused by the run-level
+        # budget, and the caller ends the run with a named stop (#1166).
+        raise
     except Exception:  # noqa: BLE001 - seed score is diagnostic, not a stop reason
         return None
 
@@ -3182,6 +3333,13 @@ def evolve(
     #: Checked at the round barrier alongside the other budgets; the run stops
     #: with ``stop_reason="max_tokens"`` and reports the spend it incurred.
     max_tokens: Optional[int] = None,
+    #: Per-call cap, checked **before** every model call (#1166). Unlike
+    #: ``max_calls`` above -- a round-barrier budget that overshoots by up to a
+    #: round -- this refuses the call itself, so ``CallLimit(max_calls=1)``
+    #: means one call. The refusal unwinds the round through
+    #: :class:`~agentdescent.budget.BudgetStop` and the run ends with
+    #: ``stop_reason="budget"``. Built by the run store; inert when ``None``.
+    call_limit: Optional["CallLimit"] = None,
     #: Stop when the run's *measured* return per token has fallen off its own
     #: peak by more than ``efficiency_floor`` (see
     #: :meth:`~agentdescent.budget.BudgetGovernor.diminishing_returns`). The
@@ -3513,6 +3671,16 @@ def evolve(
         other budgets; the async path checks per-rollout for tighter control.
         Stops with ``stop_reason="max_tokens"``. ``None`` (default) means
         unbounded.
+    call_limit:
+        A :class:`~agentdescent.budget.CallLimit` charged **before** each model
+        call: calls and dollars (at a per-call price) are reserved up front, so
+        the call that would cross the cap is never made. Different from
+        ``max_calls`` above, which is a round barrier that lets a wide round
+        overshoot. The refusal unwinds the round without a partial merge, and
+        the run stops with ``stop_reason="budget"``; the run store writes which
+        limit fired and what it observed into ``status.json``. Built by the run
+        store from ``--max-calls`` / ``--max-usd`` (or a spec's ``evolve``
+        knobs); ``None`` (default) is the run exactly as it was.
     stop_on_diminishing_returns:
         Stop when the run's own return per token has fallen off its peak by more
         than ``efficiency_floor``. The economic rule: keep buying compute while
@@ -3768,7 +3936,7 @@ def evolve(
     _budget = resolve_budget(
         budget,
         max_seconds=max_seconds, max_rollouts=max_rollouts, max_calls=max_calls,
-        max_tokens=max_tokens,
+        max_tokens=max_tokens, call_limit=call_limit,
         stop_on_diminishing_returns=stop_on_diminishing_returns,
         efficiency_floor=efficiency_floor, call_budget=call_budget,
         target_reward=target_reward, patience=patience,
@@ -3798,6 +3966,7 @@ def evolve(
     max_rollouts = _budget.max_rollouts
     max_calls = _budget.max_calls
     max_tokens = _budget.max_tokens
+    call_limit = _budget.call_limit
     stop_on_diminishing_returns = _budget.stop_on_diminishing_returns
     efficiency_floor = _budget.efficiency_floor
     call_budget = _budget.call_budget
@@ -3868,6 +4037,13 @@ def evolve(
                     f"evolve(asynchronous=True) ignores {name}=: {why}. Use the "
                     f"synchronous path if you need it.", RuntimeWarning,
                     stacklevel=2)
+        if call_limit is not None:
+            # A warning is not enough for a spend cap: an ignored one is an
+            # unbounded run that looks bounded (#1166).
+            raise ValueError(
+                "evolve(asynchronous=True) cannot enforce a run-level call cap: "
+                "the barrier-free runtime has no per-call guard yet. Run "
+                "synchronously (asynchronous=False) or drop max_calls / max_usd.")
         if max_seconds is None:
             raise ValueError(
                 "evolve(asynchronous=True) no longer invents max_seconds=20.0 "
@@ -3987,7 +4163,7 @@ def evolve(
         allocator=allocator, record_trajectories=record_trajectories,
         trajectory_store=trajectory_store, contract=contract,
         extra_artifacts=extra_artifacts,
-        population_islands=population_islands)
+        population_islands=population_islands, call_limit=call_limit)
     # Start the clock after the wiring, before the first unit of work: setup
     # is not what a time-to-quality number is asking about.
     eng.meter.start()
@@ -4014,7 +4190,17 @@ def evolve(
         seed_art = EvolvingArtifact(
             artifact_id, dict(initial_state or strategy.initial()),
             blast_radius=blast_radius, runtime=eng.runtime, strategy=strategy)
-    initial_reward = _score_seed_held_out(seed_art, held_out)
+    #: A run-level budget refusal (#1166). Its own box, for the same reason as
+    #: `contract_error` below: a worker thread cannot propagate, and it must not
+    #: be folded into `first_error` -- a cap is a clean stop, not a backend fail.
+    budget_stop: List[Optional[BudgetStop]] = [None]
+    try:
+        initial_reward = _score_seed_held_out(seed_art, held_out)
+    except BudgetStop as e:
+        # The seed score is the run's first call: a zero-call cap refuses it
+        # here, before any round is dispatched (#1166).
+        budget_stop[0] = e
+        initial_reward = None
     straggler_rounds = 0
     # Shared with the barrier-free loop: the same two questions, the same
     # tracker, and now the same epsilon (they had two).
@@ -4053,6 +4239,13 @@ def evolve(
                               efficiency_floor=efficiency_floor,
                               allocator=allocator)
     for r in range(rounds):
+        # The seed score already spent the cap (e.g. `max_calls=0`): nothing is
+        # dispatched, and the run closes with the named stop (#1166).
+        if budget_stop[0] is not None:
+            stop_reason = "budget"
+            if verbose:
+                print(f"round {r:>3}  stopping: {budget_stop[0].detail()}")
+            break
         if deadline is not None and time.time() >= deadline:
             stop_reason = "max_seconds"
             if verbose:
@@ -4219,6 +4412,16 @@ def evolve(
                 # main thread by hand -- an exception raised in a plain worker thread
                 # goes to the thread excepthook and is lost, not propagated.
                 contract_error.record(e)          # its own lock; first one wins
+            except BudgetStop as e:
+                # A run-level cap refused this call (#1166). Not a worker
+                # failure: it must not touch `first_error` or `failed_units`, or
+                # the run would end `failed` with an error instead of a named
+                # budget stop.
+                with unit_lock:
+                    if budget_stop[0] is None:
+                        budget_stop[0] = e
+                if verbose:
+                    print(f"round {r:>3}  stopping: {e.detail()}")
             except Exception as e:  # noqa: BLE001 - a backend failure
                 with unit_lock:
                     if first_error[0] is None:
@@ -4263,7 +4466,7 @@ def evolve(
             rendered = mine.render()
             outcome = eng.executor.rollout(_spec_for(eng, mine, task, rendered))
             if not outcome.ok:
-                raise _rollout_failure(outcome)
+                raise _rollout_failure(outcome, call_limit)
             output = outcome.output
             score = _checked_reward(outcome.reward, task)
             # Record the rollout before anything else can decide it does not
@@ -4319,6 +4522,10 @@ def evolve(
             try:
                 raw_proposal = propose(mine.render(), task, output, score)
             except ContractError:
+                raise
+            except BudgetStop:
+                # A budget refusal is the run's stop, not this worker's bad
+                # propose (#1166): it goes up to `_run_unit`'s named handler.
                 raise
             except Exception as e:  # noqa: BLE001 - a reflector/backend failure
                 with unit_lock:
@@ -4484,6 +4691,16 @@ def evolve(
             # read: a broken contract makes the round meaningless.
             contract_error.raise_if_set()
 
+            # A run-level cap made its refusal inside a worker (#1166). The
+            # round has nothing left to merge, so it closes here: no partial
+            # merge, no worker-failure tally, and the run ends with the named
+            # budget stop rather than an error.
+            if budget_stop[0] is not None:
+                stop_reason = "budget"
+                if verbose:
+                    print(f"round {r:>3}  stopping: {budget_stop[0].detail()}")
+                break
+
             # Decide on the round's tally rather than on the first exception. The
             # same global signal the async path uses: while NO worker has ever
             # completed a rollout, repeated total failure means the backend is
@@ -4509,6 +4726,17 @@ def evolve(
                 reports = check_reports(_step(aggregator, n_workers), aggregator)
         except ContractError:
             raise            # a caller-contract violation: the run is meaningless
+        except BudgetStop as e:
+            # The cap tripped on this thread -- a merge-side or held-out call
+            # the workers did not make (#1166). Same clean stop as the worker
+            # path: named reason, no error, no traceback.
+            with unit_lock:
+                if budget_stop[0] is None:
+                    budget_stop[0] = e
+            stop_reason = "budget"
+            if verbose:
+                print(f"round {r:>3}  stopping: {e.detail()}")
+            break
         except Exception as e:  # noqa: BLE001 - a rollout backend failure (e.g. an
             # API/credit error) shouldn't lose the run: stop and return partial results.
             run_error = _describe(e)
@@ -4539,16 +4767,30 @@ def evolve(
         # Part of the barrier too: the workers for the next round cannot start
         # until this measurement lands, retries and backoff included.
         with eng.meter.timed("merge_seconds"), eng.meter.timed("merge_gate_seconds"):
-            for attempt in range(3):
-                try:
-                    round_reward = dev.score(held_out)
-                    break
-                except ContractError:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    score_error = e
-                    if attempt < 2:
-                        time.sleep(0.2 * (attempt + 1))
+            try:
+                for attempt in range(3):
+                    try:
+                        round_reward = dev.score(held_out)
+                        break
+                    except ContractError:
+                        raise
+                    except BudgetStop:
+                        # A cap, not a bad measurement: retrying would be refused
+                        # again, and sleeping on it delays the stop (#1166).
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        score_error = e
+                        if attempt < 2:
+                            time.sleep(0.2 * (attempt + 1))
+            except BudgetStop as e:
+                # The held-out measurement is the round's last spend; the cap
+                # fired on it, so the run ends here with the named stop.
+                if budget_stop[0] is None:
+                    budget_stop[0] = e
+                stop_reason = "budget"
+                if verbose:
+                    print(f"round {r:>3}  stopping: {e.detail()}")
+                break
         if round_reward is None:
             e = score_error
             if first_error[0] is None:
@@ -4638,6 +4880,13 @@ def evolve(
         final_reward = final.score(held_out)
     except ContractError:
         raise
+    except BudgetStop as e:
+        # The cap refused the closing measurement (#1166): report the last
+        # round's reward, which is a measurement the run actually paid for.
+        if budget_stop[0] is None:
+            budget_stop[0] = e
+        stop_reason = "budget"
+        final_reward = history[-1].held_out_reward if history else 0.0
     except Exception as e:  # noqa: BLE001 - report, keep the partial result
         run_error = run_error or _describe(e)
         final_reward = history[-1].held_out_reward if history else 0.0
@@ -4649,6 +4898,13 @@ def evolve(
     if eng.test:
         try:
             test_reward = float(final.score(eng.test))
+        except BudgetStop as e:
+            # Same cap, on the closing test sweep: it stays a budget stop with
+            # a missing test score rather than becoming a crash (#1166).
+            if budget_stop[0] is None:
+                budget_stop[0] = e
+            stop_reason = "budget"
+            test_reward = None
         except Exception:  # noqa: BLE001 - a missing test score is not a crash
             test_reward = None
     if run_error:

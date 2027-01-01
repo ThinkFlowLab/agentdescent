@@ -12,8 +12,8 @@ The default recipe for a `kind` is used when no algorithm is named, and
 agentdescent algorithms [--kind K] [--json]      # same as `algorithms list`
 agentdescent algorithms list [--kind K] [--json]
 agentdescent algorithms show NAME
-agentdescent algorithms run NAME PATH [cases.jsonl] [--param k=v...] [--rounds N] [--workers N] [--probe]
-agentdescent init PATH --algorithm NAME --param KEY=VALUE [--rounds N] [--workers N]
+agentdescent algorithms run NAME PATH [cases.jsonl] --model MODEL [--base-url URL] [--param k=v...] [--rounds N] [--workers N] [--probe]
+agentdescent init PATH --algorithm NAME --model MODEL [--base-url URL] --param KEY=VALUE [--rounds N] [--workers N]
 ```
 
 `--rounds 1 --workers 1` turns the kind's default plan (for a text prompt,
@@ -25,8 +25,10 @@ subscription that cannot work is refused there instead of inside
 `evolve` -- with the same `SubscriptionInactive` / `QuotaExhausted` /
 `ProviderConfigError` answer and no run store entry. A refused probe
 ends with `next:` naming the repair (not `evolve`), and `--json`
-sets `ready: false` while `ok` stays about the plan itself (#1093).
-It is off by default: plain `plan` still runs and spends nothing.
+sets `ok: false` and `ready: false` -- the same refusal contract the MCP
+`plan` tool prints, so a host reads either key the same way on both
+surfaces (#1175). It is off by default: plain `plan` still runs and
+spends nothing, and has no `ready` key.
 
 Include cases the seed gets wrong: if the seed already scores
 the target on held-out, the run stops at once with

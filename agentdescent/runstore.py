@@ -48,7 +48,7 @@ import time
 import uuid
 import warnings
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import (Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple)
 
 from .evolution import EvolutionResult, RoundInfo
 from .surface_common import scrub_host_env
@@ -97,6 +97,181 @@ def require_budget_pair(budget_usd: Optional[float],
     """
     if budget_usd is not None and not usd_per_call:
         raise RunStoreError(_BUDGET_NEEDS_PRICE)
+
+
+#: The operator's per-run model-call ceiling (#1082): every run this process
+#: starts -- foreground or detached -- is clamped to it. A caller's
+#: ``--max-calls`` may lower it, never raise it. Calls only: a dollar ceiling
+#: needs a per-call price, and `require_budget_pair` already refuses an
+#: un-priced dollar budget rather than guessing one.
+OPERATOR_MAX_CALLS_ENV = "AGENTDESCENT_MAX_CALLS"
+
+#: What the caller asked for, carried across the detach boundary (#1082). The
+#: child is started with the clamped ``--max-calls``, so without this its
+#: ``status`` cannot tell "the ceiling bound the run" from "the caller asked
+#: for exactly this". Label only: it never changes what is enforced.
+OPERATOR_MAX_CALLS_REQUESTED_ENV = "AGENTDESCENT_MAX_CALLS_REQUESTED"
+
+#: The remainder a Ticket left, carried across the detach boundary (#1241).
+#: A Ticket that already spent part of the ceiling launches the next run
+#: *below* the ceiling, and there the applied value never equals the ceiling, so
+#: the requested-value rule below cannot see that the ceiling bound it: the run
+#: printed the same bare ``cap N`` as a caller who asked for that very number.
+#: The value is ``<run id>:<n>`` -- the number the parent applied, scoped to the
+#: run it applied it to. Only a process that inherited the variable from an
+#: ancestor's launch can see a marker naming another run, and that mismatch is
+#: what stops it: a self-consistent ``requested``/``remainder`` pair looks
+#: exactly like a clamped child from the numbers alone. Label only: it changes
+#: nothing enforced.
+OPERATOR_MAX_CALLS_REMAINDER_ENV = "AGENTDESCENT_MAX_CALLS_REMAINDER"
+
+#: The number the Ticket itself chose for one launch, carried across the detach
+#: boundary (#1247). A run this server started is resumed with ``prior +
+#: remaining``, which is neither the ceiling nor the remainder, so neither rule
+#: above can see that the Ticket -- not the caller, and not a per-run flag --
+#: picked it: the resumed run printed a bare ``cap N`` while the reply it was
+#: given said ``source: AGENTDESCENT_MAX_CALLS``. The value is ``<run id>:<n>``
+#: for the remainder's reason: it names the run it was applied to, and only the
+#: launch that was handed it writes it, so an inherited copy is not evidence
+#: about a later run. Label only: it changes nothing enforced.
+OPERATOR_MAX_CALLS_TICKET_ENV = "AGENTDESCENT_MAX_CALLS_TICKET"
+
+#: The caller's own call cap for the run, as a total over all its launches,
+#: carried from a ``resume`` to the detached child it starts (#1375). The value
+#: is ``<run id>:<n>``, run-scoped like the Ticket markers above: the child
+#: counts the calls earlier launches made (``status.calls_prior``) against it,
+#: and a cap already spent stops the run before its first call. Only ``resume``
+#: writes it, and ``launch`` drops an inherited copy.
+RESUME_CALLER_CAP_ENV = "AGENTDESCENT_RESUME_CALLER_MAX_CALLS"
+
+
+def operator_max_calls(environ: Optional[Mapping[str, str]] = None
+                       ) -> Optional[int]:
+    """The operator's per-run call ceiling, or ``None`` when unset (#1082)."""
+    env = os.environ if environ is None else environ
+    raw = env.get(OPERATOR_MAX_CALLS_ENV)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise RunStoreError(
+            f"{OPERATOR_MAX_CALLS_ENV} must be a non-negative integer, got {raw!r}")
+    return value
+
+
+def _requested_calls() -> Tuple[Optional[int], bool]:
+    """``(what the caller asked for, whether the parent recorded it)`` (#1082).
+
+    Label only. A malformed or negative value is ignored rather than refused:
+    the child was already started with the clamped argv, and this variable must
+    not be able to change anything but the wording of ``stop_detail``. A
+    present-but-empty value means "the caller named no cap of its own".
+    """
+    raw = os.environ.get(OPERATOR_MAX_CALLS_REQUESTED_ENV)
+    if raw is None:
+        return None, False
+    if not str(raw).strip():
+        return None, True
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return None, False
+    return (value, True) if value >= 0 else (None, False)
+
+
+def _scoped_marker(name: str, run_id: Optional[str]
+                   ) -> Tuple[Optional[int], bool]:
+    """``(the number a run-scoped handoff marker carries, whether it names this run)``.
+
+    Label only: a malformed value is ignored rather than refused, because the
+    child already started with its argv and this must not change anything but
+    the wording of ``stop_detail``.
+
+    The value is ``<run id>:<n>`` because the variable is inherited, not scoped:
+    a process that was itself launched below its ceiling passes it to every
+    later child, and the numbers alone cannot tell that copy from a real handoff
+    -- a stale ``requested``/``marker`` pair is self-consistent. A value naming
+    another run, or carrying no scope at all, is not evidence about this one
+    (#1241, #1247).
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return None, False
+    scope, sep, tail = str(raw).strip().partition(":")
+    if not sep or run_id is None or scope != run_id:
+        return None, False
+    try:
+        value = int(tail.strip())
+    except ValueError:
+        return None, False
+    return (value, True) if value >= 0 else (None, False)
+
+
+def _remainder_calls(run_id: Optional[str] = None
+                     ) -> Tuple[Optional[int], bool]:
+    """``(the remainder the parent applied to this run, whether it recorded one)``.
+
+    The Ticket's remainder is the grant for a launch it clamped below the
+    ceiling; see :data:`OPERATOR_MAX_CALLS_REMAINDER_ENV` for why the value is
+    run-scoped (#1241).
+    """
+    return _scoped_marker(OPERATOR_MAX_CALLS_REMAINDER_ENV, run_id)
+
+
+def _ticket_calls(run_id: Optional[str] = None
+                  ) -> Tuple[Optional[int], bool]:
+    """``(the number the Ticket chose for this run, whether it recorded one)``.
+
+    A registered resume is relaunched with ``prior + remaining``, a number that
+    is neither the ceiling nor the remainder; see
+    :data:`OPERATOR_MAX_CALLS_TICKET_ENV` for why the value is run-scoped and
+    why only the launch that was handed it writes it (#1247).
+    """
+    return _scoped_marker(OPERATOR_MAX_CALLS_TICKET_ENV, run_id)
+
+
+def _clamped_max_calls(max_calls: Optional[int],
+                       run_id: Optional[str] = None
+                       ) -> Tuple[Optional[int], bool]:
+    """``(max_calls, whether the operator's ceiling is what bound it)`` (#1082).
+
+    In the detached child ``max_calls`` is already the clamped argv value, so
+    the parent's record of what the caller asked for is what decides whether
+    the ceiling bound the run. ``run_id`` scopes the Ticket's handoff markers
+    to the run they were applied to (#1241, #1247).
+    """
+    cap = operator_max_calls()
+    if cap is None:
+        return max_calls, False
+    if max_calls is None or cap < max_calls:
+        return cap, True
+    requested, present = _requested_calls()
+    remainder, remainder_present = _remainder_calls(run_id)
+    if (remainder_present and max_calls is not None
+            and max_calls == remainder and max_calls < cap
+            and present and (requested is None or requested > max_calls)):
+        # The Ticket's remainder lowered the caller's number, so the ceiling
+        # bound this run even though the applied value is below it (#1241).
+        # The remainder names this run, so an inherited copy -- which names the
+        # ancestor it was applied to -- cannot label a run of its own.
+        return max_calls, True
+    ticket, ticket_present = _ticket_calls(run_id)
+    if (ticket_present and max_calls is not None
+            and max_calls == ticket and max_calls < cap):
+        # The Ticket chose this number for this launch: a registered resume is
+        # relaunched with its ledger plus the remainder, so the applied value is
+        # neither the ceiling nor the remainder (#1247). The marker names this
+        # run, so only the launch that was handed it can make it count.
+        return max_calls, True
+    # The label follows the clamp, not the variable: only a run whose applied
+    # value *is* the ceiling can say the ceiling bound it, so a hand-set or
+    # stale request cannot blame a ceiling that never bit (#1082).
+    return (max_calls,
+            present and max_calls == cap
+            and (requested is None or requested > cap))
 
 
 def root() -> str:
@@ -155,6 +330,27 @@ class RunStatus:
     propose_errors: int = 0
     propose_error: Optional[str] = None
     calls: int = 0
+    #: The call cap this run enforces, written before the first call (#1249).
+    #: Without it a live line read ``calls=137`` with no denominator: 137 of 200
+    #: and 137 of 20,000 looked the same, though the cap was known before the
+    #: run started. ``None`` when the run has no *call* cap (uncapped, or capped
+    #: in dollars only), and then omitted from ``to_dict`` so an uncapped run
+    #: writes yesterday's file byte for byte -- the shape rule ``stop_detail``
+    #: already follows.
+    calls_cap: Optional[int] = None
+    #: The call cap the **caller** named for this run (`evolve --max-calls`,
+    #: MCP `start(max_calls=)`, `resume --max-calls`, MCP
+    #: `resume(max_calls=)`), as a total over every launch of the run (#1375).
+    #: Not the operator ceiling and not a Ticket's number: those are re-applied
+    #: per launch as before. ``None`` when the caller named none, and then
+    #: omitted from ``to_dict``.
+    user_max_calls: Optional[int] = None
+    #: Model calls every launch of this run made, this one included (#1375).
+    #: ``calls`` is counted per launch (a resumed child starts its own meter at
+    #: 0), except while a resume enforces the caller's own total cap, when it
+    #: shows this number. Written when a launch ends and, for a resume, when it
+    #: relaunches; omitted when 0.
+    calls_total: Optional[int] = None
     #: Work started but not yet finished: actor invocations, and the merge step
     #: (``phase="merge"``). Non-zero means work is in flight even when ``calls``
     #: is still 0 or has stopped moving (long first propose #358; a reflective
@@ -175,13 +371,30 @@ class RunStatus:
     updated: Optional[float] = None
     finished: Optional[float] = None
     stop_reason: Optional[str] = None
+    #: Which limit fired and what was spent, when ``stop_reason == "budget"``
+    #: (#1166). Additive and optional: absent means "no run-level cap tripped",
+    #: and an old ``status.json`` without the key reads as ``None``.
+    stop_detail: Optional[str] = None
     error: Optional[str] = None
     kind: Optional[str] = None
     target: Optional[str] = None
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        # Shape stability (#1166): a run with no cap must write the same file it
+        # wrote before this field existed, so the key is omitted when unset.
+        if d.get("stop_detail") is None:
+            d.pop("stop_detail", None)
+        # Same rule for the live denominator (#1249): no call cap, no key.
+        if d.get("calls_cap") is None:
+            d.pop("calls_cap", None)
+        # Same rule for the caller's own cap and the earlier launches (#1375).
+        if d.get("user_max_calls") is None:
+            d.pop("user_max_calls", None)
+        if not d.get("calls_total"):
+            d.pop("calls_total", None)
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "RunStatus":
@@ -376,11 +589,38 @@ class RunDir:
     # -- reads ---------------------------------------------------------------
 
     def spec_dict(self) -> Dict[str, Any]:
-        return _read_json(self.spec_path)
+        try:
+            raw = _read_json(self.spec_path)
+        except json.JSONDecodeError as e:
+            raise RunStoreError(f"cannot read run {self.run_id!r}: {e}") from None
+        if not isinstance(raw, dict):
+            raise RunStoreError(
+                f"cannot read run {self.run_id!r}: spec.json is not an object")
+        return raw
+
+    def _status_from_file(self) -> RunStatus:
+        """Load ``status.json``, or raise if it is unreadable (#1236).
+
+        Missing files stay ``FileNotFoundError`` so ``status`` and
+        ``update_status`` can keep their existing not-found behaviour.
+        A damaged or wrong-shape file becomes ``RunStoreError`` with
+        ``cannot read run …``, which MCP already turns into ``{"error": …}``
+        and the CLI already prints as exit 2.
+        """
+        try:
+            raw = _read_json(self.status_path)
+        except json.JSONDecodeError as e:
+            raise RunStoreError(f"cannot read run {self.run_id!r}: {e}") from None
+        try:
+            if not isinstance(raw, dict):
+                raise TypeError("status.json is not an object")
+            return RunStatus.from_dict(raw)
+        except (TypeError, KeyError, AttributeError, ValueError) as e:
+            raise RunStoreError(f"cannot read run {self.run_id!r}: {e}") from None
 
     def status(self) -> RunStatus:
         try:
-            st = RunStatus.from_dict(_read_json(self.status_path))
+            st = self._status_from_file()
         except FileNotFoundError:
             raise RunStoreError(f"{self.run_id}: no status.json; not a run directory") from None
         # A process that died without writing a terminal state -- killed, OOM,
@@ -445,7 +685,7 @@ class RunDir:
     def update_status(self, **changes: Any) -> RunStatus:
         with self.status_lock():
             try:
-                st = RunStatus.from_dict(_read_json(self.status_path))
+                st = self._status_from_file()
             except FileNotFoundError:
                 st = RunStatus(run_id=self.run_id)
             for k, v in changes.items():
@@ -660,7 +900,11 @@ def _error_from_log(log_path: str) -> Optional[str]:
 
 def launch(rd: RunDir, *, budget_usd: Optional[float] = None,
            usd_per_call: Optional[float] = None,
-           env: Optional[Dict[str, str]] = None) -> RunStatus:
+           max_calls: Optional[int] = None,
+           max_usd: Optional[float] = None,
+           env: Optional[Dict[str, str]] = None,
+           user_max_calls: Optional[int] = None,
+           caller_total_max_calls: Optional[int] = None) -> RunStatus:
     """Start the run as a **detached** process and return at once.
 
     The run is ``python -m agentdescent.cli run --run-dir <path>``, started by a
@@ -670,7 +914,21 @@ def launch(rd: RunDir, *, budget_usd: Optional[float] = None,
     reaped when it ends instead of lingering as a zombie that still looks alive).
     Its stdout and stderr go to ``log.txt``.
     """
+    requested_calls = max_calls
     require_budget_pair(budget_usd, usd_per_call)
+    from .evolvespec import SpecError, build_call_limit
+    # #1196 pins that the unpriced-dollar refusal lands before ``launch``
+    # dereferences the run at all, and since #1241 the clamp reads ``rd.run_id``.
+    # So the dollar pair is refused on the raw arguments first, and the cap
+    # itself is validated after the clamp, on the value that actually applies --
+    # as at base, where a float cap above the ceiling clamped down and ran.
+    try:
+        build_call_limit(max_usd=max_usd, usd_per_call=usd_per_call)
+        max_calls, operator_bound = _clamped_max_calls(max_calls, rd.run_id)
+        build_call_limit(max_calls=max_calls, max_usd=max_usd,
+                         usd_per_call=usd_per_call)
+    except SpecError as e:
+        raise RunStoreError(str(e)) from None
     st = rd.status()
     if st.state == "running" and st.alive():
         raise RunStoreError(f"{rd.run_id} is already running (pid {st.pid})")
@@ -679,28 +937,175 @@ def launch(rd: RunDir, *, budget_usd: Optional[float] = None,
         argv += ["--budget", str(budget_usd)]
     if usd_per_call is not None:
         argv += ["--usd-per-call", str(usd_per_call)]
+    # The run-level cap crosses the detach boundary as flags, so the child
+    # charges the same way a foreground run does (#1166).
+    if max_calls is not None:
+        argv += ["--max-calls", str(max_calls)]
+    if max_usd is not None:
+        argv += ["--max-usd", str(max_usd)]
     # Scrub the merged dict, not just the ambient one: a caller-supplied
     # ``env`` is spread last and could otherwise put ``MCP_*``/``DSH_*`` back
     # into the run after the scrub (#1082). ``PYTHONPATH`` carries no marker
     # prefix, so it survives either way.
     child_env = scrub_host_env({**os.environ, "PYTHONPATH": _child_pythonpath(),
                                 **(env or {})})
+    # The dataset cache root is resolved against the cwd of whichever process
+    # reads it, and the child reads it at ``cwd=rd.path`` -- so an operator's
+    # ``AGENTDESCENT_CACHE=cache`` used to name one tree in the CLI and another
+    # in the run it started, moving the cache with every run directory (#1280).
+    # Only this launch still knows the cwd the value was typed in, so a relative
+    # value is spelled absolute here, after the scrub and after the caller's
+    # ``env`` is merged; an absolute value is forwarded untouched. Datasets only
+    # (#402/#403 normalised the store the same way).
+    for knob in ("AGENTDESCENT_CACHE", "XDG_CACHE_HOME"):
+        wanted = child_env.get(knob)
+        if wanted and not os.path.isabs(os.path.expanduser(wanted)):
+            child_env[knob] = os.path.abspath(os.path.expanduser(wanted))
+    # The Ticket's handoff markers are inherited, not scoped: a process that was
+    # itself launched below its ceiling would hand that number to every later
+    # child, and a caller who legitimately asks for exactly that number would be
+    # labelled ceiling-clamped (#1241, #1247). The scrub keeps
+    # ``AGENTDESCENT_*`` (that is why the requested value works), so these are
+    # dropped here and only restored from the ``env`` this launch was given --
+    # which is how the MCP server says "the Ticket chose this launch's number" --
+    # and restored naming *this* run, because only this launch knows the id the
+    # number was applied to.
+    child_env.pop(RESUME_CALLER_CAP_ENV, None)
+    for marker in (OPERATOR_MAX_CALLS_REMAINDER_ENV,
+                   OPERATOR_MAX_CALLS_TICKET_ENV):
+        wanted = (env or {}).get(marker)
+        child_env.pop(marker, None)
+        if wanted is not None:
+            child_env[marker] = f"{rd.run_id}:{wanted}"
+    if operator_bound:
+        # After the scrub, so it survives; label only, nothing here is enforced.
+        child_env[OPERATOR_MAX_CALLS_REQUESTED_ENV] = (
+            "" if requested_calls is None else str(requested_calls))
+    # The caller's own total cap for this run crosses the detach boundary in
+    # the run's status, written before the child exists (#1375). Only a resume
+    # passes ``caller_total_max_calls``; a fresh launch has no earlier calls.
+    before: Dict[str, Any] = {}
+    if user_max_calls is not None:
+        before["user_max_calls"] = int(user_max_calls)
+    if caller_total_max_calls is not None:
+        before["user_max_calls"] = int(caller_total_max_calls)
+        child_env[RESUME_CALLER_CAP_ENV] = f"{rd.run_id}:{int(caller_total_max_calls)}"
+    if before:
+        rd.update_status(**before)
     boot = subprocess.run([_python(), "-c", _BOOTSTRAP, rd.log_path, *argv],
                           capture_output=True, text=True, cwd=rd.path, env=child_env)
     if boot.returncode != 0 or not boot.stdout.strip().isdigit():
         raise RunStoreError(f"could not start the run: {boot.stderr.strip()[:500]}")
     pid = int(boot.stdout.strip())
-    return rd.update_status(state="running", pid=pid, started=time.time(),
-                            finished=None, error=None, stop_reason=None)
+    # A relaunch is a new launch: the previous one's stop is not this one's
+    # (#1375). The child writes the cap it enforces before its first call.
+    relaunched: Dict[str, Any] = dict(state="running", pid=pid, started=time.time(),
+                                      finished=None, error=None, stop_reason=None,
+                                      stop_detail=None)
+    if caller_total_max_calls is not None:
+        # The child only gets there after it has booted and composed the spec,
+        # so this reply carried the *previous* launch's denominator:
+        # `resume --max-calls 12` on a run stopped at 6/6 answered
+        # `running calls=6/6` (`--json`: `calls_cap: 6`, `user_max_calls: 12`).
+        # Write the denominator this launch will enforce now, with the same
+        # rule the child applies (#1384).
+        relaunched["calls_cap"] = _resume_enforced_total(
+            rd, int(caller_total_max_calls), max_calls)
+    return rd.update_status(**relaunched)
 
 
-def resume(run_id: str, *, store: Optional[str] = None, **launch_kwargs: Any) -> RunStatus:
-    """Re-launch a run on its existing ledger. The engine picks up where it stopped."""
+def _spec_call_allowance(rd: RunDir) -> Optional[int]:
+    """The per-launch call cap the run's own spec asks for, or ``None``.
+
+    ``compose`` builds it from ``evolve.max_calls`` (``_limit_from_knobs``).
+    Read defensively: a spec this cannot read leaves the reply as it was.
+    """
+    try:
+        evolve = rd.spec_dict().get("evolve") or {}
+        value = evolve.get("max_calls") if isinstance(evolve, dict) else None
+        if value is None or isinstance(value, bool):
+            return None
+        number = int(value)
+        if number < 0 or number != value:
+            return None
+        return number
+    except Exception:  # noqa: BLE001 - advisory; the child validates the spec
+        return None
+
+
+def _resume_enforced_total(rd: RunDir, caller_total: int,
+                           launch_max_calls: Optional[int]) -> int:
+    """The call cap a resumed launch enforces, as a total over the run (#1375).
+
+    Mirrors ``execute``: the caller's total, lowered to (calls earlier launches
+    made + this launch's per-launch allowance) when this launch has one. The
+    allowance is the run option / operator ceiling / Ticket number that
+    ``launch`` put on the child's argv (already clamped), else the spec's own
+    ``evolve.max_calls``.
+    """
+    allowance = (int(launch_max_calls) if launch_max_calls is not None
+                 else _spec_call_allowance(rd))
+    if allowance is None:
+        return caller_total
+    prior = calls_before_relaunch(rd.status())
+    return min(caller_total, prior + allowance)
+
+
+def calls_before_relaunch(st: RunStatus) -> int:
+    """Model calls every launch of this run made so far (#1375).
+
+    ``status.calls`` is counted per launch: a resumed child starts its meter at
+    0 and overwrites the previous launch's number. ``calls_total`` carries the
+    running total across launches; a run from before it existed falls back to
+    ``calls``.
+    """
+    if st.calls_total is not None:
+        return int(st.calls_total)
+    return int(st.calls or 0)
+
+
+def resume(run_id: str, *, store: Optional[str] = None,
+           caller_max_calls: Optional[int] = None,
+           ticket_applied: bool = False,
+           **launch_kwargs: Any) -> RunStatus:
+    """Re-launch a run on its existing ledger. The engine picks up where it stopped.
+
+    A call cap the caller named for the run is a **total** over all of its
+    launches (#1375): ``caller_max_calls`` when this resume names one, else the
+    one stored with the run (``status.user_max_calls``). The resumed child
+    counts the calls earlier launches made against it, so a cap that is already
+    spent stops the run before its first call and says so.
+
+    ``ticket_applied`` says ``max_calls`` is a number the MCP Ticket chose
+    (``prior + remaining`` or the remainder). Then the Ticket's number is what
+    the child is launched with, as before (#1214, #1244, #1253), and the
+    caller's stored cap is left out of it; a cap this resume itself names is
+    still the caller's total.
+    """
     rd = get(run_id, store=store)
     st = rd.status()
     if st.state == "running" and st.alive():
         raise RunStoreError(f"{run_id} is still running (pid {st.pid})")
-    return launch(rd, **launch_kwargs)
+    if caller_max_calls is not None:
+        from .evolvespec import SpecError, build_call_limit
+
+        try:
+            build_call_limit(max_calls=caller_max_calls)
+        except SpecError as e:
+            raise RunStoreError(str(e)) from None
+        caller_max_calls = int(caller_max_calls)
+    prior = calls_before_relaunch(st)
+    if caller_max_calls is not None:
+        total = caller_max_calls
+    elif ticket_applied:
+        total = None
+    else:
+        total = st.user_max_calls
+    changes: Dict[str, Any] = {"calls_total": prior or None}
+    if caller_max_calls is not None:
+        changes["user_max_calls"] = caller_max_calls
+    rd.update_status(**changes)
+    return launch(rd, caller_total_max_calls=total, **launch_kwargs)
 
 
 def cancel(run_id: str, *, store: Optional[str] = None, grace: float = 5.0) -> RunStatus:
@@ -715,7 +1120,11 @@ def cancel(run_id: str, *, store: Optional[str] = None, grace: float = 5.0) -> R
     st = rd.status()
     if st.pid is None or not st.alive():
         if st.state == "running":
-            st = rd.update_status(state="cancelled", finished=time.time())
+            # Clear `pending_calls` with the state: a cancelled run that kept a
+            # call in flight would hold a phantom charge against its Ticket
+            # forever (#1082).
+            st = rd.update_status(state="cancelled", finished=time.time(),
+                                  pending_calls=0)
         return st
     pgid = None
     try:
@@ -729,7 +1138,7 @@ def cancel(run_id: str, *, store: Optional[str] = None, grace: float = 5.0) -> R
     if st.alive():
         _signal(st.pid, pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
     return rd.update_status(state="cancelled", finished=time.time(),
-                            stop_reason="cancelled")
+                            stop_reason="cancelled", pending_calls=0)
 
 
 def _signal(pid: int, pgid: Optional[int], sig: int) -> None:
@@ -788,7 +1197,10 @@ _plain_held_out_warning = _plain_cli_warnings
 
 
 def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
-            usd_per_call: Optional[float] = None) -> EvolutionResult:
+            usd_per_call: Optional[float] = None,
+            max_calls: Optional[int] = None,
+            max_usd: Optional[float] = None,
+            user_max_calls: Optional[int] = None) -> EvolutionResult:
     """Run the spec in ``rd`` **in this process**, keeping the directory current.
 
     This is what the detached child calls; it is also usable directly for a
@@ -796,21 +1208,54 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
     ``on_round`` hook writes ``status.json`` and ``rounds.jsonl``; the ledger
     lives under the run so a later :func:`resume` continues it; the result and
     the materialised tree are written at the end whatever the outcome.
+
+    ``max_calls`` / ``max_usd`` are the run-level caps charged **before** each
+    model call (#1166). They are stricter than ``budget_usd``, which is a
+    between-round warning plus a ``stop_when``: a four-worker round on
+    ``max_calls=1`` still made four calls under that budget, and makes one here.
+    A capped run ends ``done`` with ``stop_reason="budget"`` and ``stop_detail``
+    naming the limit and the spend.
     """
     from .agents import Usage
-    from .evolvespec import EvolveSpec, compose
+    from .evolvespec import EvolveSpec, SpecError, build_call_limit, compose
     from .filetree import materialize
 
     # Refuse before marking running: a missing usd_per_call must not look like a
     # live run that later "ended without reporting".
     try:
         require_budget_pair(budget_usd, usd_per_call)
+        max_calls, operator_bound = _clamped_max_calls(max_calls, rd.run_id)
     except RunStoreError as e:
         rd.update_status(state="failed", finished=time.time(), error=str(e)[:2000])
         raise
 
     spec = EvolveSpec.from_dict(rd.spec_dict())
     usage = Usage()
+    # The run-level cap (#1166). Built here rather than in the engine so a
+    # detached child and a foreground run charge the same way; a spec's own
+    # `max_calls` / `max_usd` knobs are validated by `compose`.
+    try:
+        limit = build_call_limit(max_calls=max_calls, max_usd=max_usd,
+                                 usd_per_call=usd_per_call)
+    except SpecError as e:
+        # A bad cap is a refusal, not a live run: record it and never mark
+        # running, the same shape as a missing usd_per_call above.
+        rd.update_status(state="failed", finished=time.time(), error=str(e)[:2000])
+        raise RunStoreError(str(e)) from None
+    if limit is not None and operator_bound:
+        # So `status` says which ceiling stopped the run, not just "max_calls".
+        limit.source = OPERATOR_MAX_CALLS_ENV
+
+    # The caller's own cap, as a total over the run's launches (#1375). A
+    # resume hands it to the detached child in a run-scoped marker; a foreground
+    # `evolve` names it directly. Earlier launches' calls count against it.
+    resume_cap, resume_cap_present = _scoped_marker(RESUME_CALLER_CAP_ENV, rd.run_id)
+    caller_total = resume_cap if resume_cap_present else user_max_calls
+    # Calls the launches before this one made: the base of `calls_total`.
+    launch_base = calls_before_relaunch(rd.status())
+    prior = launch_base if resume_cap_present else 0
+    if user_max_calls is not None and not resume_cap_present:
+        rd.update_status(user_max_calls=int(user_max_calls))
 
     def _progress() -> None:
         # Mid-call rewrite so CLI/MCP status shows work in flight (#358).
@@ -819,11 +1264,18 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
         # actor threads store snapshots in order, never an older one last.
         try:
             with rd.status_lock():
-                rd.update_status(calls=usage.calls,
+                rd.update_status(calls=_shown_calls(),
                                  pending_calls=usage.pending,
                                  phase=usage.phase)
         except Exception:
             pass
+
+    # Earlier launches' calls, shown in `calls` only when they count against
+    # the cap this launch enforces (the caller's own total, #1375).
+    shown_prior = [0]
+
+    def _shown_calls() -> int:
+        return int(usage.calls) + int(shown_prior[0])
 
     usage.on_change = _progress
     rd.update_status(state="running", pid=os.getpid(), started=time.time(),
@@ -867,7 +1319,7 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
     def _store_round(info: RoundInfo, reward: Optional[float]) -> None:
         changes: Dict[str, Any] = dict(
             round=info.round + 1, last_reward=reward,
-            best_reward=max(best) if best else None, calls=usage.calls,
+            best_reward=max(best) if best else None, calls=_shown_calls(),
             pending_calls=usage.pending, phase=usage.phase)
         st = rd.status()
         # `committed` is per round and accumulates; `rollouts` is already a
@@ -890,6 +1342,10 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
         rd.update_status(**changes)
 
     overrides: Dict[str, Any] = {}
+    if limit is not None:
+        # Wins over a spec's own knobs: an explicit run option is the sharper
+        # instruction, exactly as every other override works (#1166).
+        overrides["call_limit"] = limit
     if budget_usd is not None:
         def stop_when(info: RoundInfo) -> bool:
             # Asked between rounds, where max_calls is; the run overshoots by at
@@ -914,8 +1370,38 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
     try:
         comp = compose(spec, usage=usage, on_round=on_round, repo_path=rd.ledger_path,
                        **overrides)
+        # The cap this run really enforces -- the run option, or the one
+        # `compose` built from the spec's knobs (#1166) -- onto the live line
+        # before the first call (#1249). A dollar-only cap has no call number,
+        # so it writes no denominator.
+        cap = limit if limit is not None else getattr(comp, "call_limit", None)
+        if caller_total is not None:
+            # The caller's cap is a total for the run (#1375): the calls earlier
+            # launches made count against it. Every other cap this launch has
+            # -- the run option, a spec knob, the operator ceiling, a Ticket's
+            # number -- is a per-launch allowance, because this child's meter
+            # starts at 0. So the enforced total is the lower of the caller's
+            # total and (earlier calls + this launch's allowance).
+            from .budget import CallLimit
+
+            enforced_total = int(caller_total)
+            if cap is not None and cap.max_calls is not None:
+                enforced_total = min(enforced_total,
+                                     prior + int(cap.max_calls))
+            if cap is None or cap is not limit:
+                cap = CallLimit(max_calls=enforced_total,
+                                max_usd=None if cap is None else cap.max_usd,
+                                usd_per_call=(usd_per_call if cap is None
+                                              else cap.usd_per_call))
+                comp.kwargs["call_limit"] = cap
+            else:
+                cap.max_calls = enforced_total
+            cap.prior_calls = prior
+            shown_prior[0] = prior
         rd.update_status(rounds=comp.kwargs.get("rounds"), notes=comp.notes,
-                         usd=None if usd_per_call is None else 0.0)
+                         calls=_shown_calls(),
+                         usd=None if usd_per_call is None else 0.0,
+                         calls_cap=(None if cap is None else cap.max_calls))
         with _plain_cli_warnings():
             result = comp.run()
     except BaseException as e:  # noqa: BLE001 - the child must report before dying
@@ -929,13 +1415,27 @@ def execute(rd: RunDir, *, budget_usd: Optional[float] = None,
         materialize(result.state, rd.tree_path)
     final = _finite_or_none(result.final_reward)
     initial = _finite_or_none(getattr(result, "initial_reward", None))
+    # Which limit fired, from whichever cap this run actually had: the run
+    # option, or the one `compose` built from the spec's knobs (#1166). `cap`
+    # is the same object the live write above put on the line (#1249).
+    detail = cap.detail() if cap is not None else None
+    stop_reason = result.stop_reason
+    if (detail is None and cap is not None and cap.prior_calls
+            and cap.max_calls is not None
+            and cap.prior_calls >= cap.max_calls and not result.error):
+        # A resume whose caller cap earlier launches already spent (#1375):
+        # no call was even tried, so nothing recorded a BudgetStop, but the
+        # run stopped on that cap and has to say so.
+        detail = cap.spent_detail()
+        stop_reason = "budget"
     rd.update_status(
         state="failed" if result.error else "done", finished=time.time(),
-        stop_reason=result.stop_reason, error=result.error,
+        stop_reason=stop_reason, stop_detail=detail, error=result.error,
         best_reward=max(best) if best else final,
         last_reward=final, initial_reward=initial,
         test_reward=_finite_or_none(getattr(result, "test_reward", None)),
-        calls=usage.calls, pending_calls=0, phase=None,
+        calls=_shown_calls(), pending_calls=0, phase=None,
+        calls_total=(launch_base + int(usage.calls)) or None,
         usd=None if usd_per_call is None else round(usage.calls * usd_per_call, 4))
     return result
 

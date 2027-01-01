@@ -10,7 +10,7 @@ Nothing here needs an API key until you point the loop at a real model.
 ## Install
 
 ```bash
-pip install "agentdescent[mcp]>=0.10.0"
+pip install "agentdescent[mcp]>=0.13.0"
 agentdescent demo                         # a complete evolution, offline, no API key, ~10 s
 agentdescent doctor                       # which agent CLIs and provider keys this machine has
 ```
@@ -65,9 +65,10 @@ print(result.rendered, result.final_reward, result.error)
 ## CLI path
 
 ```bash
-agentdescent init ./my-skill --data cases.jsonl --out spec.json
+agentdescent init ./my-skill --data cases.jsonl --out spec.json --model <model> [--base-url <url>]
 agentdescent plan spec.json            # validates and prices it; runs nothing
-agentdescent evolve spec.json --detach
+agentdescent plan spec.json --probe    # one minimal call per model; if it refuses, stop
+agentdescent evolve spec.json --max-calls N --detach  # N from the plan's upper bound
 agentdescent status                    # then: show <run_id>, apply <run_id> --dry-run, apply <run_id>
 ```
 
@@ -121,6 +122,33 @@ know a tool-using agent's bill in advance:
 ```bash
 agentdescent plan spec.json --budget 5 --usd-per-call 0.02
 ```
+
+`--budget` is checked between rounds, so a wide round can overshoot it. For a
+cap that holds **per call**, pass `--max-calls` / `--max-usd`: the call that
+would cross the limit is not made, the round winds down, and the run ends with
+`stop_reason=budget` plus the limit and the spend it observed, in `status.json`
+and in `agentdescent status`:
+
+```bash
+agentdescent evolve spec.json --max-calls 40
+agentdescent evolve spec.json --max-usd 5 --usd-per-call 0.02
+```
+
+`--max-calls 0` is a real limit — no calls at all — not "unset". Leaving both
+flags off means *this command names no cap*; it does not mean the run is
+uncapped. An operator who exports `AGENTDESCENT_MAX_CALLS=N` clamps every run
+this process starts to `N`, including one that names no cap of its own: a
+caller's `--max-calls` can lower that number but never raise it, and the clamp
+is **per run**, so a second `agentdescent evolve` from the same shell gets the
+ceiling again (`agentdescent/runstore.py:228-266`, `_clamped_max_calls`).
+
+The one place the number is spent cumulatively is a run the MCP server's
+`start` launches: one worker session is one Ticket, the ceiling is handed out
+once, and a second run in the same Ticket is granted only what is left.
+`call_limit` then carries `ticket: {ceiling, spent, remaining}`, and a spent
+Ticket refuses another `start` rather than launch a run that cannot charge a
+call ([plugin design](plugin-design.md) — `docs/plugin-design.md:595-612`,
+`agentdescent/mcp.py:440-490`, `_call_limit_payload`).
 
 The walkthrough that loads a dataset, calls a model, and evolves an instruction
 is in [Quickstart — dataset to skill](quickstart-skill.md). That path evolves a

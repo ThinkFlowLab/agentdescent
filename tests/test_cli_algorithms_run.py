@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from agentdescent import cli
@@ -28,7 +29,11 @@ def test_algorithms_run_writes_spec_and_plans(tmp_path, capsys, monkeypatch):
     ]) == 0
     captured = capsys.readouterr()
     assert f"wrote {out}" in captured.out
-    assert "next: agentdescent evolve" in captured.out
+    # #1201: the next step is the preflight plus the per-call cap, not a bare
+    # `evolve` that names neither.
+    assert "next: agentdescent plan" in captured.out
+    assert "--probe" in captured.out
+    assert "--max-calls" in captured.out
     assert str(out) in captured.out
     spec = json.loads(out.read_text())
     assert spec["algorithm"] == "gepa"
@@ -49,7 +54,9 @@ def test_algorithms_run_default_out_path(tmp_path, capsys, monkeypatch):
     out = tmp_path / "agentdescent.gepa.spec.json"
     assert out.exists()
     assert json.loads(out.read_text())["algorithm"] == "gepa"
-    assert f"next: agentdescent evolve {out.name}" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert f"next: agentdescent plan {out.name} --probe" in printed
+    assert f"then agentdescent evolve {out.name} --max-calls " in printed
 
 
 def test_algorithms_run_json_one_object(tmp_path, capsys, monkeypatch):
@@ -65,7 +72,9 @@ def test_algorithms_run_json_one_object(tmp_path, capsys, monkeypatch):
     assert payload["ok"] is True
     assert payload["spec_path"] == str(out)
     assert payload["algorithm"]["name"] == "gepa"
-    assert payload["next"] == f"agentdescent evolve {out}"
+    nxt = payload["next"]
+    assert nxt.startswith(f"agentdescent plan {out} --probe, then ")
+    assert f"agentdescent evolve {out} --max-calls " in nxt
     assert payload["tasks"] >= 4
 
 
@@ -122,7 +131,10 @@ def test_algorithms_run_kind_mismatch_speaks_run_not_init(tmp_path, capsys, monk
     err = capsys.readouterr().err
     assert "--algorithm" not in err
     assert "agentdescent init" not in err
-    assert f"agentdescent algorithms run gepa {skill / 'SKILL.md'} --kind text" in err
+    assert (
+        f"agentdescent algorithms run gepa {skill / 'SKILL.md'} --kind text "
+        "--model <model> [--base-url <url>]"
+    ) in err
     assert not list(tmp_path.glob("agentdescent.*.spec.json"))
 
 
@@ -226,7 +238,12 @@ def test_algorithms_run_plan_failure_still_reports_written_spec(tmp_path, capsys
     assert "wrote agentdescent.gepa.spec.json" in captured.out
     assert "does not exist" in captured.err
     assert "check the cases path you passed" in captured.err
-    assert "next: fix agentdescent.gepa.spec.json, then agentdescent plan" in captured.out
+    # #1382: the repair is the cases file, then the same preflight.
+    assert (f"next: create {missing} (one JSON object per line with prompt/gold "
+            "keys, at least 4 lines), then agentdescent plan "
+            "agentdescent.gepa.spec.json --probe") in captured.out
+    assert "next: fix agentdescent.gepa.spec.json" not in captured.out
+    assert "then agentdescent plan agentdescent.gepa.spec.json\n" not in captured.out
     assert "agentdescent evolve" not in captured.out
     assert (tmp_path / "agentdescent.gepa.spec.json").exists()
 
@@ -361,7 +378,11 @@ def test_algorithms_run_omitted_cases_tips_third_arg_json(tmp_path, capsys, monk
     assert payload["spec"] == str(out)
     # #694: same keys as the failed-plan shape, and never `evolve` next.
     assert payload["spec_path"] == str(out)
-    assert payload["next"] == f"agentdescent plan {out}"
+    # #1382: the default cases path is what needs creating.
+    assert payload["next"] == (
+        "create eval/cases.jsonl (one JSON object per line with prompt/gold "
+        f"keys, at least 4 lines), then agentdescent plan {out} --probe")
+    assert payload["next"] != f"agentdescent plan {out}"
     assert "pass a cases.jsonl as the third argument" in payload["error"]
     assert "does not exist" in payload["error"]
 
@@ -381,7 +402,11 @@ def test_algorithms_run_failed_plan_json_next_is_plan_not_evolve(
     assert payload["ok"] is False
     assert "at least 4 tasks" in payload["error"]
     assert payload["spec_path"] == str(out)
-    assert payload["next"] == f"agentdescent plan {out}"
+    # #1382: too few cases is fixed in the cases file, not the spec.
+    assert payload["next"] == (
+        f"add cases to {cases} until it has at least 4, then "
+        f"agentdescent plan {out} --probe")
+    assert "evolve" not in payload["next"]
     assert out.exists()
 
 
@@ -397,7 +422,10 @@ def test_algorithms_run_failed_plan_plain_next_is_plan(tmp_path, capsys, monkeyp
     captured = capsys.readouterr()
     assert f"wrote {out}" in captured.out
     assert "at least 4 tasks" in captured.err
-    assert f"next: fix {out}, then agentdescent plan {out}" in captured.out
+    assert (f"next: add cases to {cases} until it has at least 4, then "
+            f"agentdescent plan {out} --probe") in captured.out
+    assert f"next: fix {out}" not in captured.out
+    assert f"then agentdescent plan {out}\n" not in captured.out
     assert "agentdescent evolve" not in captured.out
 
 
@@ -414,7 +442,9 @@ def test_algorithms_run_resolves_a_case_variant_to_the_registered_name(
     out = tmp_path / "agentdescent.gepa.spec.json"
     assert out.exists()
     assert json.loads(out.read_text())["algorithm"] == "gepa"
-    assert f"next: agentdescent evolve {out.name}" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert f"next: agentdescent plan {out.name} --probe" in printed
+    assert f"then agentdescent evolve {out.name} --max-calls " in printed
 
 
 def test_algorithms_run_plan_failure_keeps_backup_note(tmp_path, capsys, monkeypatch):
@@ -449,3 +479,183 @@ def test_algorithms_run_plan_failure_json_has_notes(tmp_path, capsys, monkeypatc
     assert isinstance(obj["warnings"], list)
     assert any(f"{out}.bak-0" in n for n in obj["notes"])
     assert not any(k.startswith("_") for k in obj)
+
+
+def test_algorithms_run_probe_success_next_is_capped_evolve_only(
+        tmp_path, capsys, monkeypatch):
+    """#1301: after a successful --probe, next is the capped evolve only, like plan --probe."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "out.spec.json"
+    monkeypatch.setattr(
+        cli, "_probe_if_asked",
+        lambda a, spec: {"ok": True, "rows": [
+            {"field": "agent", "state": "ok", "model": "m"}]})
+    assert cli.main([
+        "algorithms", "run", "gepa", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--probe",
+    ]) == 0
+    printed = capsys.readouterr().out
+    nxt = [line for line in printed.splitlines() if line.startswith("next:")]
+    assert nxt, printed
+    line = nxt[-1]
+    assert line.startswith(f"next: agentdescent evolve {out} --max-calls "), line
+    assert "--probe" not in line
+    assert "then: " not in printed
+
+    assert cli.main([
+        "--json", "algorithms", "run", "gepa", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--probe",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["ready"] is True
+    assert payload["probe"]["ok"] is True
+    assert payload["next"].startswith(f"agentdescent evolve {out} --max-calls ")
+    assert "--probe" not in payload["next"]
+
+
+def test_algorithms_run_probe_refusal_keeps_repair_next(
+        tmp_path, capsys, monkeypatch):
+    """#1301: a refused --probe still names the repair, not evolve."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "out.spec.json"
+    repair = ("renew the subscription at the provider, or point api_key_env / "
+              "model at another plan")
+    monkeypatch.setattr(
+        cli, "_probe_if_asked",
+        lambda a, spec: {
+            "ok": False,
+            "rows": [{"field": "agent", "state": "failed", "model": "m",
+                      "next": repair}],
+        })
+    assert cli.main([
+        "algorithms", "run", "gepa", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--probe",
+    ]) == 1
+    captured = capsys.readouterr()
+    printed = captured.out
+    nxt = [line for line in printed.splitlines() if line.startswith("next:")]
+    assert nxt, printed
+    assert nxt[-1] == f"next: {repair}"
+    assert f"then: agentdescent plan {out} --probe" in printed
+    assert "evolve" not in nxt[-1]
+
+    assert cli.main([
+        "--json", "algorithms", "run", "gepa", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--probe",
+    ]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["ready"] is False
+    assert payload["next"] == repair
+    assert "evolve" not in payload["next"]
+
+
+
+def test_algorithms_run_json_keeps_plan_notes(tmp_path, capsys, monkeypatch):
+    """Successful --json keeps plan notes and init's .bak-N note (#1368)."""
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "skillopt.spec.json"
+    out.write_text('{"edited": 1}\n')
+    assert cli.main([
+        "algorithms", "run", "skillopt", str(prompt), str(cases),
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--out", str(out), "--json",
+    ]) == 0
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["ok"] is True
+    notes = obj["notes"]
+    assert any("algorithm skillopt: a strict full-held-out gate" in n for n in notes)
+    assert any(f"{out}.bak-0" in n for n in notes)
+    assert not any(k.startswith("_") for k in obj)
+    # plan --json is unchanged and is a subset of algorithms run --json notes.
+    assert cli.main(["plan", str(out), "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert any("algorithm skillopt: a strict full-held-out gate" in n
+               for n in plan["notes"])
+    for n in plan["notes"]:
+        assert n in notes
+
+
+def _no_frontmatter_library(tmp_path: Path) -> Path:
+    root = tmp_path / "lib"
+    for name in ("csv-total", "csv-mean"):
+        skill = root / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"# {name}\nsum the column\n")
+    return root
+
+
+def _workspace_cli_on_path(tmp_path: Path, monkeypatch) -> Path:
+    """Put a stub ``claude`` on PATH so plan can succeed without a host CLI.
+
+    ``algorithms run`` plans before it returns, and plan hard-refuses a
+    skill_library spec whose worker CLI is not installed (#346). CI has no
+    claude/codex/dsh/opencode, so this row failed there with exit 2 before
+    the evoskill plan notes under test could appear (#1368).
+    """
+    binary = tmp_path / "bin" / "claude"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", str(binary.parent) + os.pathsep + os.environ.get("PATH", ""))
+    return binary
+
+
+def test_algorithms_run_json_lists_every_evoskill_plan_note(
+        tmp_path, capsys, monkeypatch):
+    """Human '+N more; --json lists every note' is true for evoskill (#1368)."""
+    monkeypatch.chdir(tmp_path)
+    _workspace_cli_on_path(tmp_path, monkeypatch)
+    lib = _no_frontmatter_library(tmp_path)
+    _, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "evoskill.spec.json"
+    args = [
+        "algorithms", "run", "evoskill", str(lib), str(cases),
+        "--kind", "skill_library",
+        "--model", "m", "--base-url", "https://example.test/v1",
+        "--rounds", "1", "--workers", "1", "--out", str(out),
+    ]
+    assert cli.main(args) == 0
+    human = capsys.readouterr()
+    assert "algorithm evoskill: a bounded top-K frontier" in human.out
+    assert "--json lists every note" in human.out
+    assert cli.main(args + ["--json"]) == 0
+    obj = json.loads(capsys.readouterr().out)
+    notes = obj["notes"]
+    assert any("algorithm evoskill: a bounded top-K frontier" in n for n in notes)
+    assert any("layout=LIBRARY" in n for n in notes)
+    assert any("the per-skill SKILL.md gate is off" in n for n in notes)
+
+
+def test_algorithms_run_call_false_refusal_names_the_call_false_edit(
+        tmp_path, capsys, monkeypatch):
+    # A `module:attribute` ref that is the callable itself (the offline text
+    # agent) is written with the default call: true; plan refuses it and says
+    # "set call=False". `next` must name that edit of the written spec, in
+    # human and --json output alike, not a bare `plan --probe` that fails again.
+    monkeypatch.chdir(tmp_path)
+    prompt, cases = _prompt_and_cases(tmp_path)
+    out = tmp_path / "spec.json"
+    argv = ["algorithms", "run", "gepa", str(prompt), str(cases),
+            "--agent", "agentdescent.demo:offline_text_agent", "--out", str(out)]
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    expected = (f'set "call": false on "agent" in {out} '
+                f'({{"agent": {{"ref": "agentdescent.demo:offline_text_agent", '
+                f'"call": false}}}}), then agentdescent plan {out} --probe')
+    assert f"next: {expected}" in captured.out
+    assert f"next: fix {out}" not in captured.out
+    assert cli.main(["--json", *argv]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["next"] == expected
+    assert not any(k.startswith("_") for k in payload)

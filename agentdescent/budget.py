@@ -34,8 +34,12 @@ spent, never whether the run's numbers mean anything.
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:  # annotations only: no runtime import, no cycle risk
+    from .agents import Completion
 
 
 #: Where the fusion tournament stops being built: 75% of the budget spent.
@@ -50,6 +54,125 @@ SOFT_FLOOR = 0.75
 #: ``observe_delta`` tie-breaker. Skipping it at 90% trades that tie-breaker
 #: for the run actually finishing its round.
 HARD_FLOOR = 0.90
+
+
+class BudgetStop(Exception):
+    """A model call that a run-level call budget refused to make (#1166).
+
+    Raised by :meth:`CallLimit.reserve` **before** the call, and caught by name
+    in :mod:`agentdescent.evolution` -- the worker wrapper's generic
+    ``except Exception`` would otherwise record a clean budget stop as a failed
+    worker, and the run would end ``failed`` with an error instead of a named
+    stop.
+    """
+
+    def __init__(self, limit: str, observed: float, cap: float,
+                 source: Optional[str] = None) -> None:
+        self.limit = limit
+        self.observed = observed
+        self.cap = cap
+        #: The knob that set the cap, when it is worth naming in ``status``
+        #: (the operator's environment ceiling, #1082); ``None`` for a flag.
+        self.source = source
+        super().__init__(f"{limit}={cap} reached")
+
+    def detail(self) -> str:
+        """One line for ``status``: which limit fired and what was spent."""
+        name = f"{self.limit} ({self.source})" if self.source else self.limit
+        if self.limit == "max_calls":
+            return (f"{name}: {int(self.observed)} call(s) made, "
+                    f"cap {int(self.cap)}")
+        return f"{name}: ${self.observed:.4f} spent, cap ${self.cap:.4f}"
+
+
+@dataclass
+class CallLimit:
+    """A run-level cap on calls and dollars, charged before every call (#1166).
+
+    ``reserve()`` *is* the mechanism: it runs before the call is made, so "the
+    call did not happen" is structural rather than a check after the fact. The
+    engine's round-barrier ``max_calls`` is a different quantity -- it bounds
+    where to stop, so a four-worker round on ``max_calls=1`` still makes four
+    calls; this one bounds the calls themselves.
+
+    Thread-safe: ``metrics.measured`` wraps both worker threads and the
+    evaluation pool. ``0`` is a limit ("no calls"), not an absence.
+    """
+
+    max_calls: Optional[int] = None
+    #: A dollar cap needs a per-call price; without one it cannot be charged and
+    #: :func:`agentdescent.runstore.require_budget_pair` refuses the run.
+    max_usd: Optional[float] = None
+    usd_per_call: Optional[float] = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
+                                 compare=False)
+    _taken: int = field(default=0, init=False, repr=False, compare=False)
+    #: Calls earlier launches of the same run already made, which count against
+    #: ``max_calls`` when the cap is the caller's own total for the run (#1375).
+    #: 0 for a fresh run, and for a cap the operator ceiling or a Ticket chose.
+    prior_calls: int = 0
+    #: Names the knob in the refusal when it is not the caller's flag (#1082).
+    source: Optional[str] = None
+    _stopped: Optional[BudgetStop] = field(default=None, init=False,
+                                           repr=False, compare=False)
+
+    def reserve(self) -> None:
+        """Take the next call's slot, or raise :class:`BudgetStop`.
+
+        The slot is taken **before** the call so concurrent workers cannot both
+        pass a check that only one of them can afford.
+        """
+        with self._lock:
+            n = self._taken + 1
+            stop: Optional[BudgetStop] = None
+            if self.max_calls is not None and n + self.prior_calls > self.max_calls:
+                stop = BudgetStop("max_calls", self._taken + self.prior_calls,
+                                  self.max_calls, self.source)
+            elif self.max_usd is not None and self.usd_per_call:
+                # Tolerance: 3 x 0.01 must not exceed 0.03 through float noise.
+                if n * self.usd_per_call > self.max_usd + 1e-9:
+                    # No ``source``: a dollar cap has no operator ceiling behind
+                    # it (an un-priced one is refused before the run starts).
+                    stop = BudgetStop("max_usd", self._taken * self.usd_per_call,
+                                      self.max_usd)
+            if stop is not None:
+                if self._stopped is None:
+                    self._stopped = stop
+                raise stop
+            self._taken = n
+
+    @property
+    def stop(self) -> Optional[BudgetStop]:
+        """The refusal this limit already made, or ``None`` (#1166).
+
+        The refusal is raised inside a worker and caught somewhere else, so the
+        object recorded here is what a later handler re-raises: the numbers
+        survive the trip instead of being rebuilt from a message.
+        """
+        return self._stopped
+
+    @property
+    def calls(self) -> int:
+        """Calls this limit has admitted so far."""
+        return self._taken
+
+    def detail(self) -> Optional[str]:
+        """Why the limit refused, or ``None`` when it never did."""
+        return None if self._stopped is None else self._stopped.detail()
+
+    def spent_detail(self) -> Optional[str]:
+        """The call cap and what the run spent against it, refused or not (#1375).
+
+        A resume whose caller cap is already spent stops before its first
+        call, so nothing raised ``BudgetStop`` in that child; the status still
+        has to say the cap is spent.
+        """
+        if self._stopped is not None:
+            return self._stopped.detail()
+        if self.max_calls is None or not self.prior_calls:
+            return None
+        return BudgetStop("max_calls", self.prior_calls + self._taken,
+                          self.max_calls, self.source).detail()
 
 
 @dataclass

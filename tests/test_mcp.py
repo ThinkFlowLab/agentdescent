@@ -150,12 +150,15 @@ def test_demo_is_on_path_a_and_runs_offline_without_provider_keys(store, monkeyp
     assert out["run_id"]
     assert "COLUMN: amount" in out["learned"]
     assert any("show" in step for step in out["next"])
-    assert any(s.startswith("agentdescent algorithms run gepa ") for s in out["next"])
-    assert "agentdescent evolve agentdescent.gepa.spec.json" not in out["next"]
+    assert any("dry_run=true" in step for step in out["next"])
+    assert any("algorithm_spec" in step for step in out["next"])
+    assert all("agentdescent " not in step for step in out["next"])
+    assert all("evolve" not in step for step in out["next"])
+    assert all("call start" not in step for step in out["next"])
 
 
 def test_demo_refuses_unknown_cards_like_cli(store, capsys):
-    """#903: MCP demo errors match the CLI wording."""
+    """#903 / #1323: MCP and CLI both refuse unknown cards; MCP names tools."""
     from agentdescent import cli
 
     t = Tools(store)
@@ -163,9 +166,31 @@ def test_demo_refuses_unknown_cards_like_cli(store, capsys):
     assert unknown.get("ok") is False
     assert "unknown algorithm 'nope'" in unknown["error"]
     assert "archive_selection" in unknown["error"]
+    assert "call list_algorithms" in unknown["error"]
+    assert "agentdescent algorithms list" not in unknown["error"]
+    assert "demo --algorithm:" not in unknown["error"]
     code = cli.main(["--store", store, "demo", "--algorithm", "nope"])
     err = capsys.readouterr().err
-    assert code == 2 and unknown["error"] in err
+    assert code == 2
+    assert "unknown algorithm 'nope'" in err
+    assert "see `agentdescent algorithms list`" in err
+    assert "demo --algorithm:" in err
+    assert "call list_algorithms" not in err
+
+
+def test_demo_live_model_refusal_names_model_flags(store, monkeypatch):
+    """#1291: MCP demo uses demo_payload; the live-model refusal must name the flags."""
+    from agentdescent import demo
+
+    monkeypatch.setattr(demo, "OFFLINE_ALGORITHMS", ("archive_selection", "evoskill"))
+    out = Tools(store).demo(algorithm="gepa")
+    assert out.get("ok") is False
+    assert "does not run against the offline demo" in out["error"]
+    assert "algorithm_spec" in out["error"]
+    assert "describe_algorithm" in out["error"]
+    assert "never guess" in out["error"]
+    assert "agentdescent algorithms run" not in out["error"]
+    assert "agentdescent algorithms show" not in out["error"]
 
 
 def test_demo_evoskill_runs_offline_like_cli(store):
@@ -179,8 +204,33 @@ def test_demo_evoskill_runs_offline_like_cli(store):
     assert out["final_reward"] == 1.0
     assert out["outcomes"].get("evoskill-select", 0) >= 1
     assert "SKILL.md" in out["learned"] and "COLUMN: amount" in out["learned"]
-    assert any(s.startswith("agentdescent algorithms run evoskill ") for s in out["next"])
-    assert "agentdescent evolve agentdescent.evoskill.spec.json" not in out["next"]
+    assert any("show" in step for step in out["next"])
+    assert any("dry_run=true" in step for step in out["next"])
+    assert any("algorithm_spec" in step for step in out["next"])
+    assert all("agentdescent " not in step for step in out["next"])
+    assert all("evolve" not in step for step in out["next"])
+    assert all("list_algorithms" not in step for step in out["next"])
+
+
+def test_demo_without_algorithm_next_names_list_then_algorithm_spec(store):
+    """#1307: a default MCP demo has no card, and there is no MCP init tool."""
+    out = Tools(store).demo()
+    assert out.get("ok") is True, out
+    assert out.get("algorithm") in (None, "")
+    assert any("list_algorithms" in step for step in out["next"])
+    assert any("algorithm_spec" in step for step in out["next"])
+    assert all("agentdescent " not in step for step in out["next"])
+    assert all("init" not in step for step in out["next"])
+    assert all("evolve" not in step for step in out["next"])
+
+
+def test_demo_tool_description_names_tool_language_next():
+    """#1307: hosts that only read the schema should not be sent to the CLI."""
+    text = TOOL_DESCRIPTIONS["demo"]
+    assert "algorithm_spec" in text
+    assert "dry_run=true" in text
+    assert "list_algorithms" in text
+    assert "CLI verbs" in text or "not CLI" in text
 
 
 def test_demo_tool_description_lists_evoskill_as_offline():

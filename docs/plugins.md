@@ -21,7 +21,7 @@ installing, the offline demo and the Python 3.9 caveat; this section is the
 reference for what each host gets.
 
 ```bash
-pip install "agentdescent[mcp]>=0.10.0"   # the MCP server needs this extra (and Python >= 3.10)
+pip install "agentdescent[mcp]>=0.13.0"   # the MCP server needs this extra (and Python >= 3.10)
 agentdescent install dsh                 # or: claude-code, codex, opencode, grok-bot
 ```
 
@@ -245,7 +245,7 @@ The skill file teaches the host model one procedure, and the tool surface
 enforces its shape:
 
 ```
-doctor  →  write a spec  →  plan (show the user)  →  start  →  status (once a round)  →  show  →  ask  →  apply
+doctor  →  write a spec  →  plan (show the user; --probe on a first model)  →  start  →  status (once a round)  →  show  →  ask  →  apply
 ```
 
 That loop is **Path A** — the default MCP tool listing and the verbs to teach a
@@ -258,6 +258,15 @@ all ~39 tools as the primary path.
   the data and builds the policy bundle without running anything, then returns
   the composed `evolve()` arguments and an upper bound on agent calls. A wrong
   field fails here, by name, not in round one of a background process.
+* **The probe is on `plan`, for both surfaces, and one refusal contract comes
+  back.** `plan --probe` (CLI) and `plan(spec, probe=true)` (MCP) send one
+  minimal call per model-backed agent, through the same adapter the run would
+  use, so an expired subscription or a wrong model name is answered before a
+  run store entry exists. A refusal prints `ok: false`, `ready: false` and
+  `next` as the repair action -- identical keys and values on both surfaces, so
+  a host never has to translate its check -- and `next` never says `start`. The
+  default `probe` is off; plain `plan` still sends nothing and has no `ready`
+  key.
 * **`start` returns in under a second.** The run is a detached process; the host
   polls `status`. MCP tool calls time out and hosts restart their servers
   between sessions, so nothing blocks on `evolve()`.
@@ -268,7 +277,16 @@ all ~39 tools as the primary path.
   (`AGENTDESCENT_NESTED=1`) the allowlist defaults to the run's cwd plus
   `$AGENTDESCENT_HOME` even when it is unset; outside a worker it is only
   enforced when the variable is set. A refused write exits 2 before anything,
-  including the `.bak-N` copy, touches disk.
+  including the `.bak-N` copy, touches disk. `show --diff` checks the same set
+  there -- the destination, every file its plan names, and the backup slot
+  (a directory artifact backs up under `$AGENTDESCENT_HOME/backups/...`) -- so
+  its `apply_plan` reports that refusal instead of a write `apply` would not
+  perform (#1188). The same preview also reports the destination refusals
+  `apply` raises before that check: a text artifact whose target is a
+  directory or a symlink, a tree whose root is a symlink (#1204), a
+  destination whose nearest existing ancestor is a file (#1208), a
+  tree child blocked by a regular file on the way to a leaf (#1221),
+  and a tree leaf that is already a directory (#1223).
 * **Questions about an archive are read-only tools.** `safety` (safe to keep
   seeding from?), `portfolio` (layer ranking and a suggested budget split) and
   `audit_trace` (one adoption's evidence rings) return the same JSON as the
@@ -343,6 +361,14 @@ For `kind: skill_library`, install the evolved tree into a host skills root with
 | `opencode` | `opencode` / `open-code` | `~/.config/opencode/skill` (`$XDG_CONFIG_HOME/opencode/skill`) | singular `skill/` directory |
 | `dsh` | `dsh` / `deepseek-harness` | `~/.dsh/skills` (`$DSH_HOME/skills`) | same write/backup semantics as `--to`, no prune |
 | `grok-bot` | `grok-bot` / `grok` | refuses writes (exit 2) | prints `ask Grok Bot to save ... as a user skill` and paths; `$AGENTDESCENT_GROK_BOT_SKILLS` is read-only |
+
+For `kind: skill_dir`, whose tree keys are relative to the skill directory, `--install-to` (a host name or a path) writes into `<skills root>/<skill>/`, where `<skill>` is the target directory's name; `--to <dir>` still writes the skill's contents straight into `<dir>` (#1406).
+
+For `kind: skill_library`, `--install-to` leaves out a top-level `spec.json` that is the run's own spec (as `demo --kind skill_library --dir D` keeps at `D/spec.json`), so the host skills root receives only skill folders; plain `apply <run_id>` back to the target and `--to <dir>` still see the whole tree (#1405).
+
+Both rules also apply to `apply --from <dir> --install-to <host-or-skills-root>` (and MCP `apply(from=..., install_to=...)`), which is how a `campaign` result is installed; a `skill_library` directory is also installed without a top-level `cases.jsonl`. `--from <dir> --to <dir>` copies the directory as it is (#1409).
+
+`--install-to` is for skill trees: a run that evolved a single text artifact (`kind: text`), and a text file given to `apply --from <file>`, are refused with `--install-to <host-or-skills-root>` (and MCP `apply(install_to=...)`), whether or not the skills root exists yet, because the text would otherwise be written as a file at the skills root path. Write a text artifact with `--to FILE` (#1411). A `kind: plugin` run is refused the same way: its tree is a whole host bundle (`config.toml`, `prompts/`, `skills/`), not a skill, so it would land inside the skills root as it is. Write it back with plain `apply <run_id>`, or to another bundle directory with `--to <plugin dir>` (#1429).
 
 If a local path with the same name exists in the working directory (for example `./codex`), path semantics win with a note on `stderr` — pass `./codex` to force a cwd path unconditionally. The staging directory printed for `grok-bot` is only a suggestion; any `--to` directory works. MCP `apply(install_to=..., home=...)` resolves identically.
 
@@ -713,12 +739,26 @@ One round (plus the seed held-out scan) can overshoot by up to its call bound;
 `plan` / `evolve` / MCP `start` warn when the budget is already below that
 bound so the first round alone can blow past it.
 
+The tighter bound is the **per-call cap** from
+[Get started](start.md#real-model): `--max-calls N` on `evolve` (`--max-usd`
+beside `--usd-per-call` when a price is known), or `max_calls` / `max_usd` on
+MCP `plan` / `start`. It refuses the call that would cross the number instead
+of stopping between rounds, so it cannot overshoot; a first trial can use the
+plan's `agent_calls_upper_bound` or less. `--budget` remains the dollar bound
+for a run whose price per call is known up front.
+
 ## Evolving the plugins themselves
 
 A host **plugin** — the DSH Cordis package that adds tools and skills to `dsh`,
 a Claude Code plugin directory, a Codex skills-plus-config bundle — is one level
 up from a skill, and `kind: plugin` evolves it. The AgentDescent plugins this
 page installs are themselves valid targets.
+
+A spec loads a tree file up to the run's `agg_config.trust_region_chars`
+(32,000 by default), so the shipped `SKILL.md` (over the library default of
+28,000 bytes per file) plans as a `kind: plugin` or `kind: skill_dir` target.
+A file over that cap is refused with a message naming
+`agg_config.trust_region_chars` (#1413).
 
 ```json
 {"kind": "plugin", "host": "claude_code", "target": "./my-plugin",
@@ -765,7 +805,7 @@ validate gate, then runs the host CLI on the task:
 
 | `claude_code` | `claude -p --plugin-dir <plugin> --strict-mcp-config` | `claude plugin validate <plugin>` | the same command |
 | `codex` | skills copied to `.agents/skills/`, `config.toml` to `.codex/` | the TOML parses | `codex exec --sandbox workspace-write --skip-git-repo-check "<task>"` |
-| `opencode` | skills copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
+| `opencode` | skills from `skills/` and from `skill/` (the layout `install opencode` writes) copied to `.opencode/skills/`, `opencode.jsonc` to `.config/opencode/` | the JSON parses | `opencode run "<task>"` |
 
 A failing gate scores 0 in-band and its text is what the reflector reads, so
 "the plugin no longer registers its tool" is a learning signal, not a crashed

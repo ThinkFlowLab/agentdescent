@@ -88,7 +88,8 @@ def test_the_demo_command_runs_a_real_evolution_and_fixes_the_skill(tmp_path, mo
     assert "agentdescent apply" in out and "--dry-run" in out
     # the next-step footer must name a spec path that the init line it shows
     # actually writes (#484): bare init writes .agentdescent/<name>.evolve.json
-    assert "agentdescent plan spec.json" in out
+    assert "agentdescent plan spec.json --probe" in out
+    assert "agentdescent evolve spec.json --max-calls <N>" in out
     assert "--out spec.json" in out
 
     # the run is in the store, and the user's skill on disk is untouched
@@ -211,6 +212,26 @@ def test_demo_algorithm_unknown_name_lists_the_real_ones(tmp_path, capsys):
     assert "unknown algorithm 'nope'" in err and "archive_selection" in err
 
 
+def test_demo_algorithm_live_model_refusal_names_model_flags(tmp_path, capsys, monkeypatch):
+    # #1291: plugin-quickstart already documents this refusal with --model /
+    # --base-url; the live CLI must match so a copied command can plan.
+    # Shrink the offline set so a built-in card takes this path.
+    monkeypatch.setattr(demo, "OFFLINE_ALGORITHMS", ("archive_selection", "evoskill"))
+    work = tmp_path / "work"
+    code = cli.main(["--store", str(tmp_path / "runs"), "demo",
+                     "--dir", str(work), "--algorithm", "gepa"])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "does not run against the offline demo" in err
+    assert "needs a real model" in err
+    assert (
+        "agentdescent algorithms run gepa <path> <cases.jsonl> "
+        "--model <model> [--base-url <url>]"
+    ) in err
+    assert "agentdescent algorithms show gepa" in err
+    assert not work.exists()
+
+
 def test_offline_text_agent_uses_last_column_match():
     # ACE/DGM keep the seed and append lessons; the last COLUMN wins (#845).
     prompt = (
@@ -301,6 +322,45 @@ def test_demo_kind_skill_library_with_evoskill(tmp_path, monkeypatch):
     spec = json.loads((tmp_path / "work" / "spec.json").read_text())
     assert spec["kind"] == "skill_library"
     assert spec["algorithm"]["name"] == "evoskill"
+
+
+def test_demo_kind_skill_dir_with_evoskill_reads_the_induced_reference(tmp_path, monkeypatch):
+    # evoskill on kind=skill_dir (SINGLE_SKILL) writes induced rules to
+    # references/<slug>.md and leaves references/rules.md as seeded
+    # (`COLUMN: id`). The skill_dir offline agent read only rules.md, so
+    # `demo --kind skill_dir --algorithm evoskill` ended 0.000 -> 0.000, exit 1.
+    monkeypatch.setenv("AGENTDESCENT_HOME", str(tmp_path / "home"))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = cli.main(["--store", str(tmp_path / "runs"), "demo",
+                         "--dir", str(tmp_path / "work"),
+                         "--kind", "skill_dir", "--algorithm", "evoskill"])
+    out = buf.getvalue()
+    assert code == 0, out
+    assert "held-out reward: 0.000 -> 1.000" in out, out
+    spec = json.loads((tmp_path / "work" / "spec.json").read_text())
+    assert spec["kind"] == "skill_dir"
+    assert spec["algorithm"]["name"] == "evoskill"
+
+
+def test_the_offline_agent_prefers_an_evoskill_induced_reference(tmp_path):
+    from agentdescent import Task
+    from agentdescent.filetree import load_tree
+    from agentdescent.runners import tree_runner
+    from agentdescent.treestrategy import FileTree
+
+    demo.build(str(tmp_path))
+    tree = load_tree(str(tmp_path / demo.DEMO_SKILL))
+    run = tree_runner(demo.offline_agent(), layout="claude_skill",
+                      name=demo.DEMO_SKILL, prompt_template="{prompt}")
+    task = Task(id="t", prompt="What is the total?",
+                meta={"gold": "30", "fixtures": {"data.csv": "id,amount\n1,10\n2,20\n"}})
+    induced = dict(tree, **{"references/column-amount.md":
+                            "# column-amount\n\n- COLUMN: amount\n"})
+    assert run(FileTree(induced).render(induced), task) == "30"
+    # a learned reference without a COLUMN line falls back to rules.md
+    silent = dict(tree, **{"references/notes.md": "# notes\n"})
+    assert run(FileTree(silent).render(silent), task) == "3"
 
 
 def test_offline_evoskill_reflector_speaks_both_roles():
@@ -464,7 +524,12 @@ def test_demo_algorithm_next_steps_keep_the_algorithm(tmp_path, monkeypatch, nam
     assert "agentdescent doctor" in out
     # #1145: that spec is not on disk yet; algorithms run prints evolve later.
     assert f"agentdescent evolve agentdescent.{name}.spec.json" not in out
-    assert "--out spec.json" not in out
+    # #1201: the demo does not claim the spec exists -- `--out spec.json` is
+    # where the user's own `algorithms run` above puts it, and the two steps
+    # that consume it name the preflight and the per-call cap.
+    assert "--out spec.json" in out
+    assert "agentdescent plan spec.json --probe" in out
+    assert "--max-calls" in out
 
     buf = io.StringIO()
     with redirect_stdout(buf):

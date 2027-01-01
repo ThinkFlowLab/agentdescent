@@ -47,28 +47,33 @@ from __future__ import annotations
 import csv
 import difflib
 import json
+import math
 import os
 import shlex
 from dataclasses import dataclass, field, asdict, replace
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
 from . import algorithms as _algorithms
 from .agents import Completion, Usage, WorkspaceAgent
 from .aggregator import AggregatorConfig
 from .evolution import (MIN_HELD_OUT, EvolutionResult, SeededAppendRules, SingleSlot, Task, evolve,
                         held_out_size, reflector, small_held_out_message, tasks_from)
-from .filetree import TreeSpec, load_tree
+from .filetree import TreeError, TreeSpec, load_tree
 from .fusion import reflective_merge
 from .governance import HARNESS_BLAST_RADIUS, SKILL_BLAST_RADIUS
 from .policies import Policies
 from .rewards import SCORERS, command_scorer, scorer
 from .runners import code_runner, gated_reward, tree_runner
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
+                        nested_skill_folders, nested_skill_note,
                         parse_skill_frontmatter, skill_names_in_library,
                         validate_skill_library, validate_skill_tree)
 from .staleness import get_policy
 from .treestrategy import FileTree, tree_reflector
 from .workspec import DEFAULT_ALLOWED_PREFIXES, Ref, RefError
+
+if TYPE_CHECKING:  # annotations only: no runtime import, no cycle risk
+    from .budget import CallLimit
 
 __all__ = [
     "KINDS",
@@ -554,6 +559,29 @@ def build_tasks(spec: EvolveSpec) -> List[Task]:
         raise SpecError(f"data: {e}") from None
 
 
+def text_dropped_fixtures(tasks: Sequence[Task]) -> List[str]:
+    """Fixture file names a ``kind='text'`` prompt never shows (#1251).
+
+    :func:`build_tasks` maps a case's ``fixtures`` column into ``task.meta``,
+    and the directory runners stage it into the workspace. A text rollout is
+    ``{skill} + {prompt}`` with no workspace, so the body never reaches the
+    model: the plan said ``ok`` and the run learned nothing. A body already
+    written into its own prompt is not dropped, so an inlined case stays quiet.
+    """
+    dropped: List[str] = []
+    for task in tasks:
+        staged = (getattr(task, "meta", None) or {}).get("fixtures")
+        if not isinstance(staged, Mapping):
+            continue
+        prompt = getattr(task, "prompt", "") or ""
+        for name, body in staged.items():
+            if not isinstance(body, str) or not body or body in prompt:
+                continue
+            if str(name) not in dropped:
+                dropped.append(str(name))
+    return dropped
+
+
 def build_reward(spec: EvolveSpec) -> Callable:
     score = spec.score
     if isinstance(score, str):
@@ -746,6 +774,9 @@ class Composition:
     #: Resolved runner layout for directory kinds (``claude_skill``,
     #: ``skill_library``, …). ``None`` for ``text`` / ``policy_slot``.
     layout: Optional[str] = None
+    #: The run-level call cap this composition carries (#1166), so the run store
+    #: can name the limit that fired without re-reading the spec.
+    call_limit: Optional[Any] = None
 
     def run(self) -> EvolutionResult:
         return evolve(self.tasks, self.reward, **self.kwargs)
@@ -1079,6 +1110,103 @@ _JSON_ANNOTATION_NAMES = frozenset({
 #: field is the place for them.
 _EVOLVE_OBJECT_KNOBS_HANDLED = frozenset({"agg_config"})
 
+#: Spec knobs ``compose`` consumes itself into the run-level call cap (#1166):
+#: ``max_usd`` is a dollar cap and ``usd_per_call`` its price, and neither is an
+#: ``evolve()`` parameter. ``max_calls`` is *not* here -- ``evolve`` already
+#: takes it as the round-barrier budget, and the same number is also enforced per
+#: call, which can only be stricter.
+_COMPOSE_ONLY_KNOBS = frozenset({"max_usd", "usd_per_call"})
+
+
+def _cap_value(field: str, value: Any, *, integer: bool) -> float:
+    """One validated cap, refusing anything that is not a non-negative number.
+
+    ``0`` is a limit, not an absence (#1166): it means "no calls" / "no spend".
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        kind = "integer" if integer else "number"
+        raise SpecError(
+            f"{field}: must be a non-negative {kind}, got {value!r}")
+    if integer and int(value) != value:
+        raise SpecError(
+            f"{field}: must be a non-negative integer, got {value!r}")
+    if not math.isfinite(float(value)) or float(value) < 0:
+        raise SpecError(
+            f"{field}: must be a non-negative {'integer' if integer else 'number'}, "
+            f"got {value!r}")
+    return int(value) if integer else float(value)
+
+
+#: What an unpriced dollar cap tells the caller to add on the command line. A
+#: caller that is not the CLI passes its own ``usd_hint`` (#1196).
+CLI_CAP_HINT = "pass --usd-per-call on the command line"
+
+#: The default hint names no surface: ``runstore.launch`` / ``execute`` reach
+#: this through Python, where a flag or a tool argument would be unactionable.
+NEUTRAL_CAP_HINT = "set usd_per_call beside it"
+
+
+def build_call_limit(max_calls: Any = None, max_usd: Any = None,
+                     usd_per_call: Any = None, *,
+                     usd_hint: str = NEUTRAL_CAP_HINT) -> Optional["CallLimit"]:
+    """A validated run-level call cap, or ``None`` when neither limit is set.
+
+    Shared by ``compose`` (spec knobs) and the run store / CLI (run options): the
+    reason is the same wherever the number was typed, while the actionable hint
+    belongs to the surface -- the CLI flag, the tool's argument, or the field
+    alone for a Python caller (#1166, #1196).
+
+    ``usd_hint`` carries that surface; its default names the field without
+    assuming one, and a caller that has a flag or an argument passes its own.
+    """
+    from .budget import CallLimit
+
+    if max_calls is None and max_usd is None:
+        return None
+    limit = CallLimit(
+        max_calls=(None if max_calls is None
+                   else _cap_value("max_calls", max_calls, integer=True)),
+        max_usd=(None if max_usd is None
+                 else _cap_value("max_usd", max_usd, integer=False)),
+        usd_per_call=(None if usd_per_call is None
+                      else _cap_value("usd_per_call", usd_per_call, integer=False)))
+    if limit.max_usd is not None and not limit.usd_per_call:
+        raise SpecError(
+            "max_usd needs usd_per_call: a dollar cap cannot be charged without "
+            f"a per-call price ({usd_hint})")
+    return limit
+
+
+def _limit_from_knobs(knobs: Dict[str, Any]) -> Optional["CallLimit"]:
+    """Build the run-level per-call cap a spec asked for, or ``None`` (#1166).
+
+    Pops the keys ``evolve()`` cannot take (``max_usd`` / ``usd_per_call``) and
+    leaves ``max_calls`` in place, so the barrier budget of the same name still
+    applies -- a per-call cap of N and a barrier cap of N cannot disagree.
+    """
+    # Validate all three values first, then refuse the pair: testing the pair on
+    # the raw knob would answer a non-numeric `max_usd` with "needs usd_per_call"
+    # and lose the field that is actually wrong (#1183).
+    max_calls = (None if knobs.get("max_calls") is None
+                 else _cap_value("evolve.max_calls", knobs["max_calls"], integer=True))
+    max_usd = (None if knobs.get("max_usd") is None
+               else _cap_value("evolve.max_usd", knobs["max_usd"], integer=False))
+    usd_per_call = (None if knobs.get("usd_per_call") is None
+                    else _cap_value("evolve.usd_per_call", knobs["usd_per_call"],
+                                    integer=False))
+    # A spec can only be priced by its own field: `compose` runs before the CLI
+    # reads `--usd-per-call`, so that advice cannot be acted on here (#1183).
+    if max_usd is not None and not usd_per_call:
+        raise SpecError(
+            "evolve.max_usd needs evolve.usd_per_call beside it: a dollar cap "
+            "cannot be charged without a per-call price")
+    limit = build_call_limit(max_calls=max_calls, max_usd=max_usd,
+                             usd_per_call=usd_per_call)
+    knobs.pop("max_usd", None)
+    knobs.pop("usd_per_call", None)
+    return limit
+
+
 
 def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
     """Refuse a ``spec.evolve`` entry that ``evolve()`` could not use as given.
@@ -1101,6 +1229,11 @@ def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
     params = inspect.signature(evolve).parameters
     for key, value in evolve_knobs.items():
         param = params.get(key)
+        if param is None and key in _COMPOSE_ONLY_KNOBS:
+            # Consumed by `compose` into the run-level call cap (#1166); they are
+            # not evolve() kwargs, so a spec may carry them and they are popped
+            # before the pass-through.
+            continue
         if param is None:
             raise SpecError(
                 f"evolve.{key}: evolve() has no such parameter; valid JSON knobs are "
@@ -1147,6 +1280,31 @@ def _json_knobs(params: Mapping[str, Any]) -> List[str]:
         if set(re.findall(r"[A-Za-z_][A-Za-z_0-9.]*", text)) <= _JSON_ANNOTATION_NAMES:
             out.append(name)
     return out
+
+
+def spec_tree_spec(spec: EvolveSpec, ov: Any = None) -> Tuple["TreeSpec", AggregatorConfig]:
+    """The ``TreeSpec`` (and aggregator config) ``compose`` loads a spec's tree with.
+
+    A host plugin also takes the code extensions. The spec has no
+    ``max_file_bytes`` field, so the per-file cap a spec loads under follows the
+    trust region it runs with: a file up to ``agg_config.trust_region_chars``
+    can be loaded and changed, and a larger one could never be changed. The
+    Python ``TreeSpec`` default (28_000) stays for library callers; it had grown
+    smaller than the shipped plugin skill, which ``plan`` then refused (#1413).
+    ``ov`` is the algorithm's overrides when the spec names an algorithm.
+    ``show`` reads the original tree with the same spec, so it sees the files
+    the run saw (#1427).
+    """
+    tspec = TreeSpec()
+    if resolve_kind(spec.kind) == "plugin":
+        tspec = replace(tspec, include=tuple(tspec.include) + (
+            "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.jsx", "**/*.tsx"))
+    agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
+                    **(ov.agg_config if ov else {})}
+    cfg = build_agg_config(spec, **agg_defaults)
+    tspec = replace(tspec, max_file_bytes=max(tspec.max_file_bytes,
+                                              cfg.trust_region_chars))
+    return tspec, cfg
 
 
 def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
@@ -1210,7 +1368,9 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
                 "agent: kind='text' needs a plain Completion "
                 "(openai_compatible / host_model / claude), not a WorkspaceAgent "
                 f"({type(agent).__name__}); {WORKSPACE_AGENT_REFS} are file-editing "
-                "agents and cost a whole agent session per case")
+                "agents and cost a whole agent session per case; for a free offline "
+                "rehearsal of kind 'text' use agentdescent.demo:offline_text_agent / "
+                "offline_text_reflector")
         if "{skill}" not in spec.template or "{prompt}" not in spec.template:
             raise SpecError("template must contain {skill} and {prompt}")
         template = spec.template
@@ -1232,6 +1392,22 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
             notes.append(
                 f"target {spec.target!r} is not a file; kind=text will use the "
                 "path string itself as the prompt text")
+        # A skill_dir cases file reused as `--kind text` keeps a green plan
+        # while the CSV never reaches the prompt (#1251); name the dropped
+        # files and the two repairs, so the hinted command is not a dead end.
+        dropped = text_dropped_fixtures(tasks)
+        if dropped:
+            files = ", ".join(repr(n) for n in dropped[:3])
+            if len(dropped) > 3:
+                files += f" and {len(dropped) - 3} more"
+            repair = "inline each file's body into its prompt"
+            if chosen is not None:
+                repair += (f", or start from the cases `agentdescent demo "
+                           f"--algorithm {chosen[0].name} --dir <dir>` writes")
+            notes.append(
+                f"kind='text': the cases carry fixtures ({files}) that the text "
+                f"runner never stages -- it sends {{skill}} + {{prompt}} only, so "
+                f"the model cannot read them; {repair} (#1251)")
         defaults = {"rounds": 8, "held_out_frac": 0.3, "patience": 3,
                     "target_reward": 0.98}
         default_workers = 8
@@ -1254,15 +1430,25 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         # with every other kind and `load_tree` *raises* on a file it matches
         # but cannot represent. A skill directory that happens to carry a
         # minified bundle works today and would start failing outright.
-        tspec = TreeSpec()
-        if spec.kind == "plugin":
-            tspec = replace(tspec, include=tuple(tspec.include) + (
-                "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.jsx", "**/*.tsx"))
-        agg_defaults = {"batch_trigger": 2, "max_wait_rounds": 1,
-                        **(ov.agg_config if ov else {})}
-        cfg = build_agg_config(spec, **agg_defaults)
+        # (#1413: the per-file cap follows the trust region; see spec_tree_spec.)
+        tspec, cfg = spec_tree_spec(spec, ov)
         tspec.validate_against(cfg.trust_region_chars)
-        tree = load_tree(path, tspec)
+        try:
+            tree = load_tree(path, tspec)
+        except TreeError as e:
+            msg = str(e)
+            if "max_file_bytes=" in msg:
+                msg = msg.replace(
+                    "Add them to TreeSpec(exclude=...) to declare them outside the "
+                    "artifact, or raise max_file_bytes.",
+                    "A spec cannot set the per-file cap directly: the file is over "
+                    f"`agg_config.trust_region_chars` ({cfg.trust_region_chars:,}), so "
+                    "no diff touching it could be accepted either. Raise "
+                    "`agg_config.trust_region_chars` in the spec above the file's "
+                    "size, or split the file / move it out of the target "
+                    "(TreeSpec(exclude=...) is Python-only).")
+                raise SpecError(msg) from e
+            raise
         frozen = list(spec.frozen)
         if spec.kind == "agent_code" and not frozen:
             frozen = ["tests/**", "conftest.py"]
@@ -1276,7 +1462,25 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
         validators: List[Any] = []
         if spec.kind == "skill_dir" and spec.validate_skill:
             initial_errors = validate_skill_tree(tree)
-            if initial_errors:
+            nested = (nested_skill_folders(p for p, body in tree.items()
+                                           if body is not None)
+                      if initial_errors == ["missing-skill-md"] else [])
+            if nested:
+                # No root SKILL.md, but skills sit below it (a host skills root,
+                # a host root, the Grok Bot scaffold): "fix the frontmatter"
+                # points at a frontmatter that does not exist (#1417).
+                notes.append(
+                    nested_skill_note(str(spec.target), nested)
+                    + "; the SKILL.md structural gate is off for this run")
+                try:
+                    from .cli import guessed_plugin_bundle_note
+
+                    bundle_note = guessed_plugin_bundle_note(str(spec.target), spec.kind)
+                except Exception:  # noqa: BLE001 - a hint must never fail a plan
+                    bundle_note = None
+                if bundle_note:
+                    notes.append(bundle_note)
+            elif initial_errors:
                 notes.append(
                     "kind='skill_dir': the initial tree is not a valid Agent Skill "
                     f"({', '.join(initial_errors)}), so the SKILL.md structural gate "
@@ -1390,6 +1594,12 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     # -- knobs: kind defaults < spec.evolve < caller overrides ------------------
     knobs: Dict[str, Any] = {**defaults, **(ov.knobs if ov else {}),
                              **_evolve_pass_through(spec.evolve), **overrides}
+    # A run-level call cap, from `max_calls` / `max_usd` (+ `usd_per_call`) or
+    # from a caller's own CallLimit. Validated here, where `plan` also reaches,
+    # so a negative or non-numeric cap is refused before a run directory exists.
+    limit = _limit_from_knobs(knobs)
+    if limit is not None:
+        knobs.setdefault("call_limit", limit)
     # kind=text defaults to SeededAppendRules above; a card (gepa/ace/dgm/
     # skillopt) or compose(strategy=...) puts "strategy" in knobs and then
     # overwrites that default. Don't also claim SeededAppendRules (#879).
@@ -1479,7 +1689,8 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     return Composition(tasks=tasks, reward=reward, kwargs=kwargs, tree=tree,
                        notes=notes, audit=audit,
                        algorithm=_algorithm_echo(chosen, spec, ov) if chosen else None,
-                       layout=resolved_layout)
+                       layout=resolved_layout,
+                       call_limit=kwargs.get("call_limit"))
 
 
 def run_spec(spec: EvolveSpec, **hooks: Any) -> EvolutionResult:

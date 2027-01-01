@@ -102,6 +102,28 @@ def _rejected(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return list(payload.get("rejected") or [])
 
 
+
+def _all_model_calls_failed(payload: Dict[str, Any]) -> bool:
+    """Whether the run spent its budget on failed model calls, with no work (#1345).
+
+    True when every recorded call failed and there are no samples or rejected
+    candidates to classify instead. A genuine ``max_calls`` stop after
+    successful work (``failures == 0``, or failures fewer than calls) stays
+    on the later verdicts, including the clean budget stop from #1166.
+    """
+    usage = payload.get("usage") or {}
+    if not isinstance(usage, Mapping):
+        return False
+    try:
+        calls = int(usage.get("calls") or 0)
+        failures = int(usage.get("failures") or 0)
+    except (TypeError, ValueError):
+        return False
+    if failures <= 0 or failures != calls:
+        return False
+    return not _samples(payload) and not _rejected(payload)
+
+
 def _reward(sample: Dict[str, Any]) -> Optional[float]:
     try:
         value = sample.get("reward")
@@ -288,6 +310,61 @@ def diagnose_payload(run_id: str, *, store: Optional[str] = None) -> DiagnosisRe
                       "outcomes": outcomes},
             recommendations=("check the reflector model, endpoint and key "
                              "(`agentdescent doctor`)",))
+
+    if _all_model_calls_failed(payload):
+        usage = payload.get("usage") or {}
+        try:
+            calls = int(usage.get("calls") or 0)
+            failures = int(usage.get("failures") or 0)
+            tokens = int(usage.get("tokens") or 0)
+        except (TypeError, ValueError):
+            calls = failures = tokens = 0
+        return _report(
+            run_id, "run-failed",
+            f"the run spent its budget on failed model calls "
+            f"({failures} of {calls}); nothing was learned",
+            evidence={"usage": {"calls": calls, "failures": failures,
+                                "tokens": tokens},
+                      "stop_reason": payload.get("stop_reason"),
+                      "outcomes": outcomes},
+            recommendations=(
+                "every model call failed; set a provider key or fix the endpoint",
+                "run `agentdescent doctor` before retrying",
+            ))
+
+    # A run that stopped on its own call/dollar cap is not a verdict about the
+    # agent, the gate or the data: it simply did not get to finish. Such a run
+    # used to fall through to `agent-failures` ("fix the skill/prompt") or
+    # `partial-improvement` ("raise rounds"), and a bare `resume` keeps the
+    # spent cap (#1375), so neither next step continued it.
+    if payload.get("stop_reason") == "budget":
+        detail = payload.get("stop_detail")
+        stopped = (f"the run stopped at its budget ({detail}) before reaching "
+                   "the target" if detail else
+                   "the run stopped at its budget before reaching the target")
+        if final_value is not None:
+            stopped += f"; held-out reward {final_value:.3f}"
+        evidence: Dict[str, Any] = {"stop_reason": "budget"}
+        if detail:
+            evidence["stop_detail"] = detail
+        evidence.update({"initial_reward": float(initial) if initial is not None else None,
+                         "final_reward": final_value, "outcomes": outcomes})
+        if str(detail or "").startswith("max_usd"):
+            # `resume` has no dollar-cap argument, and the spec's own
+            # `evolve.max_usd` applies again on a relaunch.
+            nxt = ("raise `evolve.max_usd` in the spec (with "
+                   "`evolve.usd_per_call`), then start a new run: "
+                   "`agentdescent evolve <spec>`")
+        else:
+            nxt = (f"continue it with a higher total call cap: `agentdescent "
+                   f"resume {run_id} --max-calls <N>` (a bare resume keeps "
+                   "the spent cap)")
+        return _report(
+            run_id, "budget-stop", stopped,
+            evidence=evidence,
+            recommendations=(nxt,
+                             "review what the run reached: "
+                             f"`agentdescent show {run_id}`"))
 
     samples = _samples(payload)
     rejected = _rejected(payload)

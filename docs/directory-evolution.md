@@ -170,6 +170,8 @@ agentdescent apply <run_id> --install-to ~/.claude/skills
 
 `--install-to` is an alias of `--to` with the same `write_to(..., backup=True, prune=False)` semantics (extras listed, not deleted).
 
+For a `kind: skill_dir` run, `--install-to <host-or-skills-root>` installs the skill as `<skills root>/<skill>/SKILL.md`, using the target directory's name; `--to <dir>` writes the skill's contents into `<dir>` itself (#1406).
+
 Any literal prefix works too. Per rollout the runner makes a fresh workspace,
 materialises the candidate, overlays the pristine frozen files, stages the task's
 fixtures (`task.meta["fixtures"]`, or a `fixtures=` callable), runs the agent
@@ -271,7 +273,7 @@ questions with different answers. Both are on the [Sandboxes](sandboxes.md) page
   and one ceiling shared by rollouts and the gate;
 * [one ceiling across processes](sandboxes.md#one-ceiling-across-processes), read
   from the lease directory rather than from a server;
-* [three isolation levels](sandboxes.md#isolation-strength-three-levels) — a
+* [four isolation levels](sandboxes.md#isolation-strength-four-levels) — a
   trimmed environment is **not** a boundary; `ContainerProvider` is.
 
 ```python

@@ -238,8 +238,8 @@ descriptions are written for the *calling model*, since that is who reads them.
 | Tool | Returns | Notes |
 |---|---|---|
 | `doctor()` | available agents, providers, missing keys | call first |
-| `plan(spec)` | validated spec + cost estimate | **does not run**; `validate()` resolves refs and builds `Policies`, so composition errors surface here |
-| `start(spec, budget_usd?)` | `run_id` | detaches; returns in < 1 s |
+| `plan(spec, usd_per_call?, budget_usd?, probe?, max_calls?, max_usd?)` | validated spec + cost estimate, and `call_limit` when a cap was asked for | **does not run**; `validate()` resolves refs and builds `Policies`, so composition errors surface here |
+| `start(spec, budget_usd?, usd_per_call?, max_calls?, max_usd?)` | `run_id` | detaches; returns in < 1 s; `max_calls` / `max_usd` cap the run's model calls (#1184) |
 | `status(run_id?)` | `status.json` (+ last 3 rounds) | cheap; safe to poll |
 | `show(run_id, diff=true)` | evolved tree, `write_to(dry_run=True)` plan, unified diff, `outcomes()` | what the user reads before deciding |
 | `apply(run_id, to?)` | files written, backup path | **destructive**; host must confirm with the user |
@@ -368,8 +368,13 @@ composed by a profile. Verified against the current developer preview:
 - id: hooks-agentdescent
   name: '@deepseek-ai/dsh-hooks-claude-code'
   config:
-    configPath: ~/.dsh/skills/agentdescent/hooks.json
+    configPath: "/home/you/.dsh/skills/agentdescent/hooks.json"
 ```
+
+`configPath` is the absolute path of the `hooks.json` that this install wrote
+(`$DSH_HOME/skills/agentdescent/hooks.json`, or under `--home`): the
+`@deepseek-ai/dsh-hooks-claude-code` bridge reads it with a plain
+`readFileSync`, which does not expand `~` (#1388).
 
 The env block is not optional and is the one DSH-specific trap: without it the
 MCP server starts with no provider credentials, `doctor` reports every reflector
@@ -592,6 +597,24 @@ Two guards keep this from folding in on itself:
   running; the CLI refuses too — `evolve` exits 2 with `reason: nested-run`
   before it reads the spec or creates a run — and `doctor` reports nested mode
   plus the guard (`nested`, `nested_guard`).
+* **An operator ceiling on model calls.** `AGENTDESCENT_MAX_CALLS`, when the
+  operator sets it, caps the calls **every** run this process starts -- the
+  foreground `evolve` and the detached one alike. A caller's `--max-calls` can
+  lower the ceiling but never raise it, and a run that names no cap of its own
+  still gets it; reaching it ends the run `done` with `stop_reason="budget"`
+  and a `stop_detail` naming the variable. A detached run reads the same: the
+  child starts with the clamped `--max-calls` and learns what the caller asked
+  for through an internal label-only variable, so `status` says which knob bound
+  it from either path. So "a worker asked for an unbounded run" is answered by
+  the environment, not by review. The MCP surface takes the same numbers —
+  `plan` / `start` accept `max_calls` / `max_usd` and report `call_limit` with
+  what was asked for and what will be enforced, so a host sees a request of 9
+  come back as 2 with `source: AGENTDESCENT_MAX_CALLS` (#1184). One worker
+  session is one Ticket, so the server does not hand the ceiling out again per
+  run: a second `start` is clamped to what the Ticket has left, `call_limit`
+  then carries `ticket: {ceiling, spent, remaining}`, and a spent Ticket
+  refuses another `start` instead of launching a run that cannot charge a
+  single call (#1082).
 * **The controller never hot-swaps itself.** A self-evolved plugin reaches the
   user's real installation only through `apply`, which is a human decision on
   a diff, after an L1 oracle gate, with a backup. The loop can improve its own

@@ -98,10 +98,39 @@ agentdescent apply <run_id>            # writes it, keeping a backup
 pointing at `agentdescent.demo:offline_agent` — a subprocess that reads the
 skill off disk — so anything less than the output above exits 1 and names the
 run directory to open. `apply` without `--dry-run` leaves a backup at
-`csv-total.bak-0`. To rehearse *your own* spec against the same free pair,
-point its `agent` and `reflect` at `agentdescent.demo:offline_agent` and
-`{"ref": "agentdescent.demo:offline_reflector", "call": false}` — both are
-public and inside the ref allowlist.
+`csv-total.bak-0`. To rehearse *your own* spec against a free pair,
+point its `agent` and `reflect` at the offline pair that `agentdescent demo
+--dir` writes for **that spec's kind**. `agentdescent demo` writes a different
+pair per kind, and the `skill_dir` pair does not run on the other two: on
+`kind='text'` `plan` refuses it, and on `skill_library` the run fails. All of
+these refs are public and inside the ref allowlist.
+
+| kind | `agent` | `reflect` |
+|---|---|---|
+| `skill_dir` (default demo) | `agentdescent.demo:offline_agent` | `{"ref": "agentdescent.demo:offline_reflector", "call": false}` |
+| `text` (`demo --kind text`, also `--algorithm gepa` / `ace` / `dgm` / `rrsi` / `skillopt`) | `{"ref": "agentdescent.demo:offline_text_agent", "call": false}` | `{"ref": "agentdescent.demo:offline_text_reflector", "call": false}` |
+| `skill_library` (`demo --kind skill_library`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_library_reflector", "call": false}` |
+| `skill_library` (`demo --algorithm evoskill`) | `agentdescent.demo:offline_library_agent` | `{"ref": "agentdescent.demo:offline_evoskill_reflector", "call": false}` |
+
+The offline reflectors in the `skill_dir` and `skill_library` kind rows answer
+in the tree `<EDITS>` protocol, but `evolve spec.json --algorithm evoskill`
+(and `plan --algorithm evoskill`) does not swap the reflector for you, so for
+an evoskill rehearsal use the `demo --algorithm evoskill` row
+(`offline_evoskill_reflector`, with `"batch_size": 1`); `plan` warns when
+evoskill is paired with an `<EDITS>` reflector (#1389).
+
+The reverse also holds: a spec that `demo --algorithm evoskill` wrote carries
+`offline_evoskill_reflector`, and running it under the default engine or
+`archive_selection` (`evolve spec.json --algorithm archive_selection`, or
+after removing `algorithm`) drops that reflector's reply as no proposal, so
+every round considers nothing and the run ends at the seed reward with exit 0.
+For those engines use the kind's `<EDITS>` row; `plan` warns about this
+pairing too.
+
+`tournament` and `campaign` warn about both pairings as well, once per arm
+whose effective algorithm mismatches the spec's demo reflector (prefixed
+`arm <name>:` in a tournament), on stderr in the human, `--json` and
+`--dry-run` forms (#1403).
 
 ### What `doctor` reports
 
@@ -503,7 +532,7 @@ agentdescent serve         # a read-only panel on http://127.0.0.1:8787/
 Run logs are at `~/.agentdescent/runs/<id>/log.txt`, and the spec that produced
 them sits beside it, re-runnable from anywhere.
 
-Two failure modes worth recognising:
+Three failure modes worth recognising:
 
 * **A run fails with `Connection refused` partway through.** A detached run
   inherits the environment of whatever launched it, including a proxy. If that
@@ -516,6 +545,10 @@ Two failure modes worth recognising:
   `host_model_unavailable`, and the warnings `evolve` and `resume` print. A
   `host_model` spec resumed from a shell does exactly this: it has no host to
   borrow from, so every proposal raises and the rounds pass in silence.
+* **A dataset-backed example dies with `OSError: [Errno 30] Read-only file
+  system` under `~/.cache/agentdescent`.** On a container or CI host whose home
+  is read-only, point `AGENTDESCENT_CACHE` (or `XDG_CACHE_HOME`) at a writable
+  directory — the run store's `AGENTDESCENT_HOME` does not move this cache.
 
 ## 9. Running the test suite
 

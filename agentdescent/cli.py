@@ -43,6 +43,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -52,9 +53,12 @@ from urllib.parse import urlparse
 from . import runstore
 from .evolution import (SELECT_SET_NOTE, _check_apply_paths, _file_tree_backup_path,
                         reward_set_line)
-from .evolvespec import (KINDS, EvolveSpec, SpecError, budget_round_overshoot_warning,
-                         compose, estimate, fold_kind, load_spec, resolve_kind,
-                         _POLICY_SLOTS)
+from .evolvespec import (CLI_CAP_HINT, KINDS, EvolveSpec, SpecError,
+                         budget_round_overshoot_warning,
+                         build_call_limit, compose, estimate, fold_kind, load_spec,
+                         resolve_kind, _POLICY_SLOTS)
+from .filetree import _entry_kind
+from .probe import first_failed_next
 
 __all__ = ["main", "doctor_report", "starter_spec"]
 
@@ -78,6 +82,10 @@ def _version() -> str:
             return "unknown"
 
 #: Set in every worker's environment by the plugin runner and the MCP server so a
+#: The `stop_reason` a run-level call cap writes (#1166): the budget fired, and
+#: `stop_detail` names which limit and what it observed.
+BUDGET_STOP = "budget"
+
 #: host that is itself being evolved cannot start a nested run. See docs/plugins.md.
 NESTED_ENV = "AGENTDESCENT_NESTED"
 
@@ -175,6 +183,11 @@ def _status_line(st: runstore.RunStatus) -> str:
         ph = f" phase={st.phase}" if st.phase else ""
         pending = f" pending={st.pending_calls}{ph}"
     tail = f" [{st.stop_reason}]" if st.stop_reason else ""
+    # Which limit fired and what it cost, on the same line: a reader asking
+    # "why did my run stop" should not have to open `status.json` (#1166).
+    if st.stop_detail:
+        tail = (f" [{st.stop_reason}: {st.stop_detail}]" if st.stop_reason
+                else f" [{st.stop_detail}]")
     err = f" error: {st.error}" if st.error else ""
     # Reflector exceptions, cumulative (#395): a run can finish `done` with only
     # these to say that it never learned anything.
@@ -183,8 +196,13 @@ def _status_line(st: runstore.RunStatus) -> str:
         perr = f" propose_errors={st.propose_errors}"
         if st.propose_error and not st.error:
             perr += f" (first: {st.propose_error})"
+    # The cap the run enforces, beside the spend (#1249): `calls=137/200` says
+    # how far along it is before `stop_detail` exists, and an uncapped run keeps
+    # the bare `calls=137` it always printed.
+    calls = (f"{st.calls}/{st.calls_cap}" if st.calls_cap is not None
+             else f"{st.calls}")
     return (f"{st.run_id}  {st.state:<9} round {rounds:<6} "
-            f"calls={st.calls}{pending}{tok}{perr}{reward}{usd}"
+            f"calls={calls}{pending}{tok}{perr}{reward}{usd}"
             f"  {st.kind or '?'}:{st.target or '?'}{tail}{err}")
 
 
@@ -383,6 +401,45 @@ def require_existing_target(path: str, kind: Optional[str]) -> Optional[str]:
     return missing_target_message(path)
 
 
+#: Kinds whose artifact is a directory tree (not a single file or slot).
+_DIRECTORY_KINDS = ("skill_dir", "skill_library", "agent_dir", "agent_code", "plugin")
+
+
+def _directory_target_file_message(path: str, kind: str) -> Optional[str]:
+    """Why a directory kind cannot take ``path`` when it is a file (#1443).
+
+    Mirrors ``text_target_dir_message`` (#755): ``plan`` refuses a file target
+    for these kinds, so writing the starter first leaves a broken spec on disk.
+    """
+    if kind not in _DIRECTORY_KINDS:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.exists(expanded) or os.path.isdir(expanded):
+        return None
+    parent = os.path.dirname(os.path.abspath(expanded))
+    return (f"target {path!r} is a file, not a directory; kind={kind} evolves a "
+            f"directory tree. Point the target at its parent directory '{parent}', "
+            "or use --kind text to evolve the file as a single prompt")
+
+
+def _skill_library_root_skill_message(path: str, kind: str) -> Optional[str]:
+    """Why ``kind=skill_library`` refuses a single-skill directory (#1444).
+
+    A root ``SKILL.md`` means the directory is one skill; seeding starter
+    libraries there mutates the user's real skill with placeholder folders.
+    """
+    if kind != "skill_library":
+        return None
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or not os.path.isfile(os.path.join(root, "SKILL.md")):
+        return None
+    parent = os.path.dirname(os.path.abspath(root))
+    return (f"target {path!r} already has a root SKILL.md, so it is a single skill "
+            "directory, not a skill_library. Use --kind skill_dir to evolve this "
+            "single skill, or point --kind skill_library at a parent library "
+            f"directory containing <skill-name>/SKILL.md folders (for example '{parent}')")
+
+
 def guess_kind(path: str) -> str:
     """The spec kind ``init`` / ``algorithms run`` assume for ``path`` without ``--kind``.
 
@@ -410,6 +467,119 @@ def guess_kind(path: str) -> str:
             and count_library_skills(p) >= 2):
         return "skill_library"
     return "skill_dir"
+
+
+def _in_codex_plugin_dir(path: str) -> bool:
+    """Whether ``path`` lies under Codex's plugin directory (#1437).
+
+    Codex installs the shared Claude Code package (``integrations/claude-code``,
+    with ``.claude-plugin/``) under ``$CODEX_HOME/plugins/`` or
+    ``~/.codex/plugins/`` (``plugins/cache/<marketplace>/<plugin>/<version>``).
+    """
+    target = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    roots = []
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        roots.append(codex_home)
+    roots.append(os.path.join(os.path.expanduser("~"), ".codex"))
+    for root in roots:
+        plugins = os.path.realpath(os.path.abspath(
+            os.path.join(os.path.expanduser(root), "plugins")))
+        try:
+            if os.path.commonpath([target, plugins]) == plugins and target != plugins:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
+    """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
+
+    ``init``, ``algorithms run`` and MCP ``algorithm_spec`` used to pick
+    ``claude_code`` only when ``.claude-plugin/`` exists and ``dsh`` otherwise,
+    so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode bundle
+    (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
+    for ``dsh``. The layout is read from the markers each host uses:
+
+    - ``.claude-plugin/`` -> ``claude_code``, or ``codex`` when the package is
+      inside Codex's plugin directory (``$CODEX_HOME/plugins/`` or
+      ``~/.codex/plugins/``), where Codex installs the same format (#1437)
+    - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
+    - ``config.toml`` or ``.codex/`` -> ``codex``
+    - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
+      ``skill/`` directory -> ``opencode``
+
+    With no marker the host stays ``dsh``, as before. When markers name more
+    than one host, or none is found, the note says so and names the ``host``
+    field, so the guess is not silent.
+    """
+    p = os.path.expanduser(path)
+    found: List[str] = []
+    if os.path.exists(os.path.join(p, ".claude-plugin")):
+        # Codex installs this same package from its marketplace, so a copy
+        # under Codex's plugin directory is a Codex plugin (#1437).
+        found.append("codex" if _in_codex_plugin_dir(p) else "claude_code")
+    dsh_pkg = False
+    if os.path.isfile(os.path.join(p, "package.json")):
+        try:
+            with open(os.path.join(p, "package.json"), encoding="utf-8") as fh:
+                pkg = json.load(fh)
+            dsh_pkg = isinstance(pkg, dict) and "dsh" in pkg
+        except (OSError, ValueError):
+            dsh_pkg = False
+    if os.path.exists(os.path.join(p, "cordis.patch.yml")) or dsh_pkg:
+        found.append("dsh")
+    if (os.path.isfile(os.path.join(p, "config.toml"))
+            or os.path.exists(os.path.join(p, ".codex"))):
+        found.append("codex")
+    if (os.path.isfile(os.path.join(p, "opencode.jsonc"))
+            or os.path.isfile(os.path.join(p, "opencode.json"))
+            or os.path.exists(os.path.join(p, ".opencode")) or os.path.isdir(os.path.join(p, "skill"))):
+        found.append("opencode")
+    hosts = "`dsh`, `claude_code`, `codex` or `opencode`"
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return "dsh", (
+            f"kind=plugin: no host layout marker found under {path} "
+            "(.claude-plugin/, cordis.patch.yml or a package.json with `dsh`, "
+            "config.toml or .codex/, opencode.json(c), .opencode/ or skill/); "
+            f'wrote "host": "dsh" -- set `host` to {hosts} if that is wrong')
+    host = found[0]
+    return host, (
+        f"kind=plugin: {path} has layout markers of more than one host "
+        f"({', '.join(found)}); wrote \"host\": \"{host}\" -- set `host` to "
+        f"{hosts} if that is wrong")
+
+
+def guessed_plugin_bundle_note(path: str, kind: str) -> Optional[str]:
+    """Say a guessed ``skill_dir`` target is laid out as a Codex / OpenCode plugin bundle.
+
+    ``guess_kind`` reads only ``.claude-plugin/`` and ``cordis.patch.yml`` as a
+    plugin, so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode
+    bundle (``skill/`` + ``opencode.json(c)``) is guessed ``skill_dir`` and the
+    #1417 note points at the skill inside it, without saying that
+    ``--kind plugin`` evolves the bundle. The guessed kind stays as it is: a
+    host root such as ``~/.codex`` has the same layout (#1417). Only a host that
+    the layout names on its own counts; an ambiguous layout gets no note.
+    """
+    if kind != "skill_dir":
+        return None
+    p = os.path.expanduser(path)
+    if not os.path.isdir(p):
+        return None
+    host, host_note = detect_plugin_host(p)
+    if host not in ("codex", "opencode") or host_note is not None:
+        return None
+    if not nested_skills_on_disk(path):
+        return None
+    article = "a Codex" if host == "codex" else "an OpenCode"
+    return (f"kind='skill_dir': {path} has the layout of {article} plugin "
+            f"bundle; to evolve the bundle as a plugin instead, write the spec "
+            f"with --kind plugin (`init` / `algorithms run`; MCP "
+            f"algorithm_spec: kind=\"plugin\"), which writes "
+            f"\"host\": \"{host}\"")
 
 
 def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] = None,
@@ -463,8 +633,7 @@ def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] =
         spec["entrypoint"] = ["python", "main.py"]
         spec["reflect"] = dict(llm)
     if kind == "plugin":
-        spec["host"] = ("claude_code" if os.path.exists(os.path.join(p, ".claude-plugin"))
-                        else "dsh")
+        spec["host"] = detect_plugin_host(p)[0]
         spec["reflect"] = dict(llm)
     if kind == "policy_slot":
         # `target` is a slot, not a path, and `data` holds refs rather than rows
@@ -614,9 +783,13 @@ def doctor_report(*, home: Optional[str] = None) -> Dict[str, Any]:
                 f"then in a Grok Bot chat ask it to rewrite its `agentdescent` skill "
                 f"from {info['path']}")
         elif info.get("mcp") == "broken":
-            problems.append(
-                f"{name}: the MCP launcher points at a deleted interpreter; "
-                f"run `agentdescent install {name}`")
+            if info.get("mcp_error"):
+                problems.append(
+                    f"{name}: {info['mcp_error']}; fix it and re-run `agentdescent doctor`")
+            else:
+                problems.append(
+                    f"{name}: the MCP launcher points at a deleted interpreter; "
+                    f"run `agentdescent install {name}`")
         elif info["state"] in ("stale", "partial"):
             msg = (
                 f"{name}: the installed integration is {info['state']} "
@@ -760,7 +933,8 @@ def demo_payload(
                 f"demo --algorithm: {algo!r} does not run against the offline demo "
                 f"agent (it needs a real model); offline: "
                 f"{list(demo_mod.OFFLINE_ALGORITHMS)}. Run it for real with "
-                f"`agentdescent algorithms run {algo} <path> <cases.jsonl>` "
+                f"`agentdescent algorithms run {algo} <path> <cases.jsonl> "
+                f"--model <model> [--base-url <url>]` "
                 f"(`agentdescent algorithms show {algo}` for its parameters)")
     try:
         demo_mod.resolve_demo_kind(algo, kind)
@@ -794,6 +968,14 @@ def demo_payload(
     init = getattr(result, "initial_reward", None)
     learned = demo_mod.learned_summary(result.state, kind=used_kind)
     ok = result.final_reward >= 1.0
+    # #1270: a run the operator cap stopped is not a demo that fell short -- the
+    # status already names the limit and what it observed, so both the human
+    # footer and --json read that instead of blaming the demo.
+    note = ""
+    if not ok:
+        stop_detail = rd.status().stop_detail
+        note = (f"the run stopped at {stop_detail}" if stop_detail
+                else "the final reward never reached 1.0")
     # #902: one list feeds both the human footer and --json.next, and with
     # --algorithm NAME the "your own run" steps keep the algorithm just shown.
     target = {"text": "<your-prompt.txt>",
@@ -802,28 +984,40 @@ def demo_payload(
         # #1145: do not point at evolve agentdescent.{algo}.spec.json — that
         # file is only written when `algorithms run` succeeds, and that
         # command already prints `evolve` with the absolute path it wrote.
+        # #1201: `--out spec.json` gives the next two steps a real path; the
+        # cap is a placeholder because the footer has no estimate yet.
         own_steps = [
             f"agentdescent algorithms run {algo} {target} <your-cases.jsonl> "
-            f"--model <model> [--base-url <url>] --rounds 1 --workers 1",
+            f"--model <model> [--base-url <url>] --rounds 1 --workers 1 --out spec.json",
+            "agentdescent plan spec.json --probe",
+            "agentdescent evolve spec.json --max-calls <N>",
             "agentdescent doctor",
         ]
     elif used_kind == "text":
         own_steps = [
-            f"agentdescent init {target} --kind text --data <your-cases.jsonl> --out spec.json",
+            f"agentdescent init {target} --kind text --data <your-cases.jsonl> --out spec.json "
+            f"--model <model> [--base-url <url>]",
             "agentdescent doctor",
-            "agentdescent plan spec.json",
+            "agentdescent plan spec.json --probe",
+            "agentdescent evolve spec.json --max-calls <N>",
         ]
     elif kind == "skill_library":
         own_steps = [
-            f"agentdescent init {target} --kind skill_library --data <your-cases.jsonl> --out spec.json",
+            f"agentdescent init {target} --kind skill_library --data <your-cases.jsonl> --out spec.json "
+            f"--model <model> [--base-url <url>]",
             "agentdescent doctor",
-            "agentdescent plan spec.json",
+            "agentdescent plan spec.json --probe",
+            "agentdescent evolve spec.json --max-calls <N>",
         ]
     else:
+        # #1217: the README demo path must name the same preflight and
+        # per-call cap that #1201 already put on `demo --algorithm`.
         own_steps = [
-            f"agentdescent init {target} --data <your-cases.jsonl> --out spec.json",
+            f"agentdescent init {target} --data <your-cases.jsonl> --out spec.json "
+            f"--model <model> [--base-url <url>]",
             "agentdescent doctor",
-            "agentdescent plan spec.json",
+            "agentdescent plan spec.json --probe",
+            "agentdescent evolve spec.json --max-calls <N>",
         ]
     next_steps = [
         f"agentdescent show  {rd.run_id}",
@@ -854,7 +1048,7 @@ def demo_payload(
             for info in result.history
         ],
         "next": next_steps,
-        **({} if ok else {"note": "lower than expected for the demo; see the run store"}),
+        **({} if ok else {"note": note}),
     }
 
 
@@ -916,7 +1110,8 @@ def _print_demo_human(payload: Dict[str, Any], *, store: Optional[str] = None,
               f"outcomes: {payload['outcomes']}")
     print(f"what it learned:  {payload['learned']}")
     if not payload["ok"]:
-        print("\n(that is lower than expected for the demo; the run store has the detail:")
+        cause = payload.get("note") or "that is lower than expected for the demo"
+        print(f"\n({cause}; the run store has the detail:")
         try:
             print(f" {runstore.get(payload['run_id'], store=store).path})")
         except runstore.RunStoreError:
@@ -1245,6 +1440,37 @@ _STARTER_LIBRARY_SKILLS = (
 )
 
 
+def nested_skills_on_disk(path: str) -> List[str]:
+    """Skill folders below ``path`` when it has no root ``SKILL.md`` (#1417).
+
+    Reads the directory listing only: direct ``<name>/SKILL.md`` children and
+    ``skills/<name>/SKILL.md`` / ``skill/<name>/SKILL.md`` one level further.
+    """
+    from .skillspec import SKILL_FILE, nested_skill_folders
+
+    root = os.path.expanduser(path)
+    if not os.path.isdir(root) or os.path.exists(os.path.join(root, SKILL_FILE)):
+        return []
+    found: List[str] = []
+
+    def _scan(rel: str) -> None:
+        d = os.path.join(root, rel) if rel else root
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for name in names:
+            if os.path.isfile(os.path.join(d, name, SKILL_FILE)):
+                prefix = f"{rel}/" if rel else ""
+                found.append(f"{prefix}{name}/{SKILL_FILE}")
+
+    _scan("")
+    for sub in ("skills", "skill"):
+        if os.path.isdir(os.path.join(root, sub)):
+            _scan(sub)
+    return nested_skill_folders(found)
+
+
 def count_library_skills(path: str) -> int:
     """How many ``*/SKILL.md`` folders sit directly under ``path``."""
     root = os.path.expanduser(path)
@@ -1310,6 +1536,9 @@ def _refuse_linked_dest(root: str, path: str) -> None:
 
 def _skill_library_seed_plan(path: str) -> List[Tuple[str, str, str]]:
     """``(skill_dir, dest, body)`` for the starters still needed; writes nothing (#1003)."""
+    why = _skill_library_root_skill_message(path, "skill_library")
+    if why:
+        raise ValueError(why)
     root = os.path.expanduser(path)
     if not os.path.isdir(root):
         return []
@@ -1357,6 +1586,247 @@ def ensure_skill_library_tree(path: str) -> List[str]:
     return _write_skill_library_seed(planned)
 
 
+def _starter_has_placeholders(spec: Dict[str, Any]) -> bool:
+    """True when a starter-spec block still has a value ``plan`` refuses (#1295)."""
+    for field in ("agent", "reflect"):
+        block = spec.get(field)
+        if not isinstance(block, dict):
+            continue
+        if any(_is_placeholder(value) for value in block.values()):
+            return True
+    return False
+
+
+def _init_then_plan_line(out: str, spec: Dict[str, Any]) -> str:
+    """The ``then:`` follow-up ``init`` prints after writing ``out`` (#1295).
+
+    A plan-ready spec names the same preflight every other first-run surface
+    already teaches. A spec that still has placeholders names the repair
+    instead of a ``plan`` that would exit 2.
+    """
+    if _starter_has_placeholders(spec):
+        return (f"re-run with --model / --base-url, or fill the placeholders "
+                f"in {out}, then agentdescent plan {out} --probe")
+    return f"agentdescent plan {out} --probe"
+
+
+def _needs_model_url_repair(spec: Dict[str, Any], error: str = "") -> bool:
+    """True when plan refused because model/URL still need filling in (#1360)."""
+    if _starter_has_placeholders(spec):
+        return True
+    err = error or ""
+    return (
+        "is still the placeholder" in err
+        or "re-run init / `algorithms run` with `--model` / `--base-url`" in err
+    )
+
+
+def _model_url_repair_next(out: str) -> str:
+    """CLI ``next`` when the starter still needs ``--model`` / ``--base-url`` (#1360).
+
+    Same repair ``init`` already names, worded as re-run ``algorithms run`` so
+    a user who just ran that verb is not sent only to ``plan --probe``.
+    """
+    return (f"re-run algorithms run with --model / --base-url, or fill the "
+            f"placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _plan_model_url_repair_next(out: str) -> str:
+    """CLI ``next`` when bare ``plan`` refused a starter's placeholders.
+
+    ``plan`` does not know which verb wrote the spec, and the Path A recipe
+    (`demo` footer, `init` ``then:``) writes it with ``init``. Naming only
+    ``algorithms run`` sent an ``init`` user to a verb whose positional
+    ``name`` (the algorithm) they never chose, and a bare
+    ``algorithms run --model ...`` exits 2 on usage. Name both starter
+    writers, as the error text itself does ("re-run init / `algorithms
+    run`"). ``algorithms run``'s own ``next`` keeps naming itself (#1360).
+    """
+    return (f"re-run init / algorithms run with --model / --base-url, or fill "
+            f"the placeholders in {out}, then agentdescent plan {out} --probe")
+
+
+def _plan_failed_next(out: str, spec: Dict[str, Any], error: str = "") -> Optional[str]:
+    """``next`` for a bare ``plan`` refusal, or ``None`` to print none.
+
+    When placeholders come with a data refusal (too few cases), the
+    cases-file repair is named first, as ``algorithms run`` already does
+    (#1382): the placeholder-only line hid that the cases file was short too.
+    """
+    placeholder = _needs_model_url_repair(spec, error)
+    data_step = _data_repair_step(spec, error) if placeholder else None
+    if data_step:
+        # Only beside the placeholder repair: a data-only refusal keeps its
+        # stderr-only `error:` line (#553), which already names the cases.
+        return (f"{data_step}, and re-run init / algorithms run with "
+                f"--model / --base-url or fill the placeholders in {out}, "
+                f"then agentdescent plan {out} --probe")
+    if placeholder:
+        return _plan_model_url_repair_next(out)
+    return None
+
+
+def _data_repair_step(spec: Dict[str, Any], error: str = "") -> Optional[str]:
+    """The cases-file repair when plan refused the data, not the spec (#1382, #1447).
+
+    A missing ``data.path``, fewer than four tasks, or a malformed or
+    unreadable cases file is fixed in the cases file; nothing in the written
+    spec is wrong. ``None`` for any other refusal.
+    """
+    err = error or ""
+    data = spec.get("data") if isinstance(spec, dict) else None
+    path = data.get("path") if isinstance(data, dict) else None
+    where = path if isinstance(path, str) and path else "the cases file"
+    if "data.path" in err and "does not exist" in err:
+        return (f"create {where} (one JSON object per line with prompt/gold "
+                f"keys, at least {_MIN_TASKS_FOR_SPLIT} lines)")
+    if _MIN_TASKS_MSG in err:
+        return f"add cases to {where} until it has at least {_MIN_TASKS_FOR_SPLIT}"
+    if not (isinstance(data, dict) and isinstance(path, str) and path):
+        return None
+
+    # Anchor to the errors _read_rows_file and build_tasks emit, so column
+    # names or paths quoted by a spec-level refusal do not change its repair.
+    prefix = f"data.path {os.path.expanduser(path)!r}: "
+    if err.startswith(prefix):
+        detail = err[len(prefix):]
+        if detail.startswith("invalid JSON at line "):
+            location = re.match(r"invalid JSON at line ([0-9]+), column ([0-9]+)", detail)
+            at = (f" at line {location.group(1)}, column {location.group(2)}"
+                  if location else "")
+            return f"fix {where} (correct the invalid JSON{at})"
+        if detail.startswith("cannot read UTF-8 file"):
+            return f"fix {where} (make sure it is a readable UTF-8 file, not a directory)"
+        if detail.startswith("expected a JSON list of rows"):
+            return f"fix {where} (write a JSON list of rows with prompt/gold keys)"
+        if detail.startswith("use .json, .jsonl, .csv or .tsv"):
+            return (f"fix {where} (save the cases as .json, .jsonl, .csv or .tsv "
+                    f'and set "data.path" in the written spec to that file)')
+    if err == "tasks_from() got no rows":
+        return (f"fix {where} (add cases until it has at least "
+                f"{_MIN_TASKS_FOR_SPLIT}; one JSON object per line with prompt/gold keys)")
+    if (err.startswith("data: ")
+            and "Pass prompt= to name the question column." in err
+            and re.search(r"\brow [0-9]+ has no .*? column; it has ", err, re.DOTALL)):
+        prompt = str(data.get("prompt", "prompt"))
+        return f"fix {where} (each case must be an object with a {prompt!r} key)"
+    return None
+
+
+#: Tail of the ``Ref`` resolution error when a ``module:attribute`` ref was
+#: called as a factory but the attribute is the callable itself (workspec).
+_CALL_FALSE_HINT = "set call=False if the attribute is already the callable"
+
+
+def _call_false_repair_step(out: str, spec: Dict[str, Any],
+                            error: str = "") -> Optional[str]:
+    """The ``"call": false`` repair when plan refused a ref called as a factory.
+
+    ``algorithms run --agent agentdescent.demo:offline_text_agent`` writes
+    ``{"ref": ...}`` with the default ``call: true``; plan then fails with
+    ``calling it with [] failed (... missing 1 required positional argument)``
+    and says ``set call=False``, but the generic retry only said ``fix <spec>``
+    (human) or ``plan <spec> --probe`` (``--json``), which fails again. The
+    starter writers cannot express ``call: false``, so the repair is an edit of
+    the written spec. ``None`` for any other refusal.
+    """
+    err = error or ""
+    if _CALL_FALSE_HINT not in err:
+        return None
+    field = "agent"
+    for name in ("agent", "reflect", "score"):
+        if re.search(rf"(?:^|[\s;]){name}: '", err):
+            field = name
+            break
+    block = spec.get(field) if isinstance(spec, dict) else None
+    ref = block.get("ref") if isinstance(block, dict) else block
+    if isinstance(ref, str) and ref:
+        example = '{"' + field + '": {"ref": "' + ref + '", "call": false}}'
+        return f'set "call": false on "{field}" in {out} ({example})'
+    return f'set "call": false on the "{field}" ref in {out}'
+
+
+def _failed_plan_retry_line(out: str, spec: Dict[str, Any], error: str = "") -> str:
+    """``next`` after ``algorithms run`` wrote a spec that plan refused (#694, #1299, #1360).
+
+    A data refusal names the cases-file repair first, never ``fix <spec>``
+    (#1382); unfilled placeholders on top of it are named as well.
+    """
+    call_step = _call_false_repair_step(out, spec, error)
+    if call_step:
+        return call_step + f", then agentdescent plan {out} --probe"
+    data_step = _data_repair_step(spec, error)
+    if data_step:
+        if _needs_model_url_repair(spec, error):
+            return (f"{data_step}, and re-run algorithms run with --model / "
+                    f"--base-url or fill the placeholders in {out}, then "
+                    f"agentdescent plan {out} --probe")
+        return f"{data_step}, then agentdescent plan {out} --probe"
+    if _needs_model_url_repair(spec, error):
+        return _model_url_repair_next(out)
+    return f"agentdescent plan {out} --probe"
+
+
+def _print_algorithms_run_failed_next(out: str, next_line: str) -> None:
+    """Human ``next:`` for a failed ``algorithms run`` plan (#694, #1360).
+
+    A placeholder repair line is already complete, so it is printed as-is
+    (matching ``--json``). Other refusals keep ``fix <out>, then plan --probe``.
+    """
+    if next_line == f"agentdescent plan {out} --probe":
+        print(f"next: fix {out}, then {next_line}")
+    else:
+        print(f"next: {next_line}")
+
+
+def _absolutize_starter_paths(spec: Dict[str, Any], *, data_given: bool) -> None:
+    """Make the file paths a starter spec records absolute, in place (#1374).
+
+    Uses the same ``os.path.abspath(os.path.expanduser(...))`` as MCP
+    ``algorithm_spec``. Mirrors :meth:`EvolveSpec.absolutise` on what counts
+    as a path: ``policy_slot``'s ``target`` is a slot name, and a ``text``
+    target is the prompt itself unless it names an existing file. A default
+    ``data.path`` (``eval/cases.jsonl``, the user passed no data) stays as it
+    is, so the ``create eval/cases.jsonl`` hint keeps naming it as before. A
+    ``score.cmd`` grader that names a file (``./grade.sh``) rather than a
+    program on ``PATH`` is absolutized the same way.
+    """
+    def absolute(p: str) -> str:
+        return os.path.abspath(os.path.expanduser(p))
+
+    kind = spec.get("kind")
+    target = spec.get("target")
+    if isinstance(target, str) and kind != "policy_slot":
+        if kind != "text" or os.path.isfile(absolute(target)):
+            spec["target"] = absolute(target)
+    data = spec.get("data")
+    if data_given and isinstance(data, dict) and isinstance(data.get("path"), str):
+        data["path"] = absolute(data["path"])
+    score = spec.get("score")
+    if isinstance(score, dict) and "cmd" in score:
+        cmd = score["cmd"]
+        is_str = isinstance(cmd, str)
+        if not is_str and not isinstance(cmd, (list, tuple)):
+            return
+        argv = shlex.split(cmd) if is_str else list(cmd)
+        if argv and isinstance(argv[0], str) and (
+                os.sep in argv[0] or argv[0].startswith(".")):
+            argv = [absolute(argv[0]), *argv[1:]]
+            score["cmd"] = shlex.join(argv) if is_str else argv
+
+
+def _default_starter_spec_name(path: str) -> str:
+    """Name a default starter spec after its target (#1451).
+
+    Normalize lexically, as ``_absolutize_starter_paths`` does for the
+    recorded target: the name follows the directory or file the user referred
+    to, a symlink keeps the name the user gave, and the target need not exist.
+    """
+    if not path:
+        return "spec"
+    return os.path.basename(os.path.abspath(os.path.expanduser(path))) or "spec"
+
+
 def write_starter_spec(
     path: str,
     *,
@@ -1379,10 +1849,12 @@ def write_starter_spec(
     Returns ``(out_path, spec, report, providers_out)``. Raises ``ValueError``
     (including :class:`~agentdescent.algorithms.AlgorithmError`) for a bad
     algorithm / param / agent mismatch. ``follow_up`` is ``"plan"`` for ``init``
-    (appends ``then: agentdescent plan …``) or ``None`` when the caller will
-    plan itself (#674). ``rounds`` / ``workers`` (``--rounds`` / ``--workers``)
-    replace the kind's ``evolve.rounds`` / ``evolve.n_workers`` so a cheap
-    trial needs no hand-edited JSON; left out, the kind defaults stay (#707).
+    (appends ``then: agentdescent plan … --probe`` when the spec is plan-ready,
+    or a repair line when placeholders remain, #1295) or ``None`` when the
+    caller will plan itself (#674). ``rounds`` / ``workers`` (``--rounds`` /
+    ``--workers``) replace the kind's ``evolve.rounds`` / ``evolve.n_workers``
+    so a cheap trial needs no hand-edited JSON; left out, the kind defaults
+    stay (#707).
     ``params`` is an already-parsed ``{name: value}`` mapping (the MCP
     ``algorithm_spec`` tool); it replaces ``param`` so keys and values are
     never round-tripped through ``KEY=VALUE`` strings (#729).
@@ -1403,8 +1875,16 @@ def write_starter_spec(
     missing = require_existing_target(path, kind)
     if missing:
         raise ValueError(missing)
+    target_kind = kind if kind is not None else guess_kind(path)
+    # Refuse a file target for a directory kind before starter_spec runs host
+    # detection or anything is written (#1443), and never seed a skill_library
+    # into a single-skill directory that already has a root SKILL.md (#1444).
+    for why in (_directory_target_file_message(path, target_kind),
+                _skill_library_root_skill_message(path, target_kind)):
+        if why:
+            raise ValueError(why)
     params = dict(params) if params is not None else parse_cli_params(param)
-    spec = starter_spec(path, kind=kind, data=data, agent=agent,
+    spec = starter_spec(path, kind=target_kind, data=data, agent=agent,
                         agent_explicit=agent_explicit, model=model,
                         base_url=base_url, key_env=key_env,
                         algorithm=algorithm, algorithm_params=params)
@@ -1434,7 +1914,7 @@ def write_starter_spec(
     if out is None:
         out = os.path.join(
             ".agentdescent",
-            f"{os.path.basename(path.rstrip('/')) or 'spec'}.evolve.json")
+            f"{_default_starter_spec_name(path)}.evolve.json")
     # Every destination is link-checked before any backup or seed write (#1008):
     # a link at the `--out` leaf, at the providers file, or at a starter
     # directory was dereferenced, so the spec landed outside the tree and the
@@ -1465,6 +1945,13 @@ def write_starter_spec(
         if os.path.isfile(out):
             _preflight_write(_backup_slot(out))
         library_seeded = _write_skill_library_seed(plan)
+    # #1374: the spec must be readable from any directory, like the one MCP
+    # `algorithm_spec` writes (it absolutizes its inputs before this call, so
+    # its output is unchanged) and the copy stored beside a run. Relative
+    # paths a user later writes into a spec by hand are still resolved by
+    # `plan` / `evolve` against their own cwd; only what this writer puts in
+    # the file changes.
+    _absolutize_starter_paths(spec, data_given=data is not None)
     column_notes: List[str] = []
     if spec["kind"] != "policy_slot" and isinstance(spec.get("data"), dict):
         columns, column_notes = detect_data_columns(data)
@@ -1515,6 +2002,34 @@ def write_starter_spec(
                        f"the previous copy is saved as {backup}"))
     for line in column_notes:
         report.append(("note", line))
+    if spec["kind"] == "skill_dir":
+        nested = nested_skills_on_disk(path)
+        if nested:
+            # A host skills root, a host root or the Grok Bot scaffold is
+            # guessed skill_dir and used to be written without a word (#1417).
+            from .skillspec import nested_skill_note
+
+            report.append(("warning", nested_skill_note(path, nested)))
+    if kind is None:
+        # A Codex / OpenCode bundle is guessed skill_dir; name --kind plugin.
+        bundle_note = guessed_plugin_bundle_note(path, spec["kind"])
+        if bundle_note:
+            report.append(("warning", bundle_note))
+    if spec["kind"] == "plugin":
+        host_note = detect_plugin_host(path)[1]
+        if host_note:
+            report.append(("warning", host_note))
+        dsh_target = os.path.expanduser(path)
+        if (spec.get("host") == "dsh" and os.path.isdir(dsh_target)
+                and not os.path.isfile(os.path.join(dsh_target, "package.json"))):
+            # Same pointer `plan` refuses with, said when the spec is written (#1432).
+            skill = os.path.join(path.rstrip("/") or path, "skills", "agentdescent")
+            report.append(("warning", (
+                f"kind=plugin: target {path!r} has \"host\": \"dsh\" but no "
+                f"`package.json`, so it is not a dsh plugin package and `plan` "
+                f"will refuse it; point `target` at a dsh plugin package such as "
+                f"`integrations/dsh-agentdescent`, or evolve the installed skill "
+                f"as `kind: skill_dir` with target {skill!r}")))
     if spec["kind"] == "text":
         from .evolvespec import looks_like_path_target
         if looks_like_path_target(path) and not os.path.isfile(os.path.expanduser(path)):
@@ -1544,7 +2059,9 @@ def write_starter_spec(
         # not run it, so say so here rather than only at `plan` (#368).
         report.append(("warning", f"this plugin's host `{host}` needs `{_CLI_BINARIES[host]}` "
                        f"on PATH to load it and run rollouts, and it is not there; "
-                       f"`plan` will refuse until it is installed"))
+                       f"`plan` will refuse until it is installed"
+                       + _codex_shared_format_hint(host, doctor_report()["agent_clis"])
+                       ))
     if follow_up == "plan":
         if spec["kind"] == "policy_slot":
             problems = spec["data"]["problems"]
@@ -1574,7 +2091,7 @@ def write_starter_spec(
                            "(selection rule) or evoskill (proposer/generator); "
                            "`agentdescent demo --algorithm evoskill` runs evoskill offline; "
                            "`agentdescent algorithms list --kind skill_library`"))
-        report.append(("then", f"agentdescent plan {out}"))
+        report.append(("then", _init_then_plan_line(out, spec)))
     return out, spec, report, providers_out
 
 
@@ -1765,6 +2282,19 @@ _CLI_BINARIES = {
 }
 
 
+def _codex_shared_format_hint(host: str, clis: Mapping[str, Any]) -> str:
+    """Name ``host: codex`` when a Claude Code plugin could run under Codex (#1437).
+
+    Codex reads the Claude Code plugin format, so a ``.claude-plugin/`` package
+    runs with ``"host": "codex"``. Only said when the host is ``claude_code``,
+    ``claude`` is missing and ``codex`` is on PATH.
+    """
+    if host == "claude_code" and not clis.get("claude") and clis.get("codex"):
+        return ('; Codex reads the same plugin format; set "host": "codex" '
+                "to run it with codex")
+    return ""
+
+
 def _missing_cli_messages(spec: EvolveSpec,
                           fields: Optional[Sequence[str]] = None) -> List[str]:
     """Hard-fail messages when a CLI the run will execute is absent from PATH.
@@ -1818,7 +2348,9 @@ def _missing_cli_messages(spec: EvolveSpec,
             out.append(f"host: `{ref}` loads the plugin and runs every rollout, "
                        f"and needs `{binary}` on PATH; install `{binary}` (the "
                        f"host must match the plugin's format, so a different "
-                       f"`agent.ref` does not help); see `agentdescent doctor`")
+                       f"`agent.ref` does not help)"
+                       + _codex_shared_format_hint(ref, clis)
+                       + "; see `agentdescent doctor`")
             continue
         # Directory kinds refuse a plain Completion for `agent` (#791): naming
         # `openai_compatible` here sends the user into `init_agent_mismatch` /
@@ -1894,6 +2426,35 @@ def _bare_opencode_gateway_messages(spec: EvolveSpec) -> List[str]:
     ]
 
 
+def _dsh_plugin_package_messages(spec: EvolveSpec) -> List[str]:
+    """Hard-fail when a ``kind: plugin``, ``host: dsh`` target is not a dsh plugin package (#1432).
+
+    ``install dsh`` writes the harness home ``~/.dsh`` (``cordis.patch.yml`` +
+    ``skills/agentdescent/``), which ``init --kind plugin`` detects as
+    ``host: dsh``. The dsh rollout setup runs ``pnpm install`` inside the
+    candidate, so a target without ``package.json`` failed every rollout in
+    setup with ``ERR_PNPM_NO_PKG_MANIFEST`` and the run ended ``0.000``.
+    Only ``package.json`` presence is checked, so a package pnpm rejects for
+    another reason still fails in its own gate. A missing target keeps the
+    existing "does not exist" error.
+    """
+    if spec.kind != "plugin" or spec.host != "dsh":
+        return []
+    target = str(spec.target)
+    path = os.path.expanduser(target)
+    if not os.path.isdir(path) or os.path.isfile(os.path.join(path, "package.json")):
+        return []
+    skill = os.path.join(target.rstrip("/") or target, "skills", "agentdescent")
+    return [
+        f"host: `dsh` loads a dsh plugin package, and target {target!r} has no "
+        f"`package.json` (the harness home `agentdescent install dsh` writes is "
+        f"not a plugin package), so every rollout would fail in setup with "
+        f"ERR_PNPM_NO_PKG_MANIFEST; point `target` at a dsh plugin package such "
+        f"as `integrations/dsh-agentdescent`, or evolve the installed skill as "
+        f"`kind: skill_dir` with target {skill!r}"
+    ]
+
+
 def require_cli_on_path(spec: EvolveSpec) -> None:
     """Refuse evolve/MCP start when a CLI binary the run needs is missing
     (#346; the plugin ``host`` too, #368).
@@ -1902,7 +2463,8 @@ def require_cli_on_path(spec: EvolveSpec) -> None:
     before ``runstore.create`` / ``launch``.
     """
     msgs = (_missing_cli_messages(spec) + _placeholder_messages(spec)
-            + _bare_opencode_gateway_messages(spec))
+            + _bare_opencode_gateway_messages(spec)
+            + _dsh_plugin_package_messages(spec))
     if msgs:
         raise SpecError("; ".join(msgs))
 
@@ -2083,6 +2645,96 @@ def _propose_fail_rounds_text(spec: EvolveSpec) -> str:
     return {1: "one round", 2: "two rounds"}.get(n, f"{n} rounds")
 
 
+_EDITS_OFFLINE_REFLECTORS = (
+    "agentdescent.demo:offline_library_reflector",
+    "agentdescent.demo:offline_reflector",
+)
+_EVOSKILL_OFFLINE_REFLECTOR = "agentdescent.demo:offline_evoskill_reflector"
+#: The demo ``<EDITS>`` offline reflector per tree kind (agent_dir has no demo
+#: fixture of its own; it uses the skill_dir tree protocol).
+_TREE_EDITS_DEMO_REFLECTORS = {
+    "skill_dir": "agentdescent.demo:offline_reflector",
+    "skill_library": "agentdescent.demo:offline_library_reflector",
+    "agent_dir": "agentdescent.demo:offline_reflector",
+}
+
+
+def _spec_ref(block: Any) -> Optional[str]:
+    if isinstance(block, Mapping):
+        ref = block.get("ref")
+    elif isinstance(block, str):
+        ref = block
+    else:
+        ref = None
+    return ref if isinstance(ref, str) else None
+
+
+def _spec_algorithm_name(spec: EvolveSpec) -> Optional[str]:
+    raw = spec.algorithm
+    name = raw.get("name") if isinstance(raw, Mapping) else raw
+    if not isinstance(name, str):
+        return None
+    from . import algorithms
+
+    try:
+        return algorithms.get(name).name
+    except algorithms.AlgorithmError:
+        return name
+
+
+def _evoskill_edits_reflector_warning(spec: EvolveSpec) -> Optional[str]:
+    """Warn when evoskill is paired with a demo ``<EDITS>`` offline reflector (#1389).
+
+    The demo's ``skill_dir`` / ``skill_library`` offline reflectors answer in the
+    tree ``<EDITS>`` protocol, while evoskill's Proposer/Generator expects
+    ``create <name>`` and a SKILL.md body. The run still exits 0, but stores the
+    raw ``<EDITS>`` blob as an induced skill; ``demo --algorithm evoskill`` swaps
+    in ``offline_evoskill_reflector`` and ``batch_size: 1``, ``evolve
+    --algorithm`` does not.
+    """
+    if _spec_algorithm_name(spec) != "evoskill":
+        return _evoskill_reflector_edits_engine_warning(spec)
+    ref = _spec_ref(spec.reflect if spec.reflect is not None else spec.agent)
+    if ref not in _EDITS_OFFLINE_REFLECTORS:
+        return None
+    return (f"reflect {ref} speaks the <EDITS> protocol; evoskill expects its "
+            "Proposer/Generator protocol, so the raw <EDITS> reply can be stored "
+            "as an induced skill. For a free offline rehearsal use "
+            f'{{"ref": "{_EVOSKILL_OFFLINE_REFLECTOR}", "call": false}} and '
+            '"batch_size": 1 (as `agentdescent demo --algorithm evoskill` writes).')
+
+
+def _evoskill_reflector_edits_engine_warning(spec: EvolveSpec) -> Optional[str]:
+    """Warn when the demo evoskill offline reflector meets a non-evoskill engine.
+
+    The reverse of #1389: a spec that ``demo --algorithm evoskill`` wrote pairs
+    ``offline_evoskill_reflector`` with evoskill. Running that spec under the
+    default engine or ``archive_selection`` (``evolve --algorithm
+    archive_selection``, or after dropping ``algorithm``) hands the tree
+    ``<EDITS>`` parser a ``create <name>`` line or a bare SKILL.md, which it
+    drops as no proposal: every round has ``considered: 0`` and the run ends
+    at the seed reward with exit 0.
+    """
+    kind = getattr(spec, "kind", None)
+    if kind not in _TREE_EDITS_DEMO_REFLECTORS:
+        # kind=text reads one-sentence rules, and the evoskill reflector's
+        # SKILL.md reply still commits there (measured 0.000 -> 1.000).
+        return None
+    ref = _spec_ref(spec.reflect if spec.reflect is not None else spec.agent)
+    if ref != _EVOSKILL_OFFLINE_REFLECTOR:
+        return None
+    algo = _spec_algorithm_name(spec)
+    engine = f"algorithm {algo}" if algo else "the default engine"
+    rehearsal = f"of {algo}" if algo else "without evoskill"
+    edits_ref = _TREE_EDITS_DEMO_REFLECTORS[kind]
+    return (f"reflect {ref} speaks evoskill's Proposer/Generator protocol, but "
+            f"{engine} reads tree <EDITS> replies, so its reply is dropped "
+            "as no proposal and the run ends at the seed reward. For a free "
+            f'offline rehearsal {rehearsal} use {{"ref": "{edits_ref}", "call": false}} '
+            "(as `agentdescent demo` writes for this kind), or run it with "
+            "evoskill.")
+
+
 def _unusable_refs(spec: EvolveSpec) -> List[str]:
     """Warnings for agents this machine cannot actually run.
 
@@ -2196,6 +2848,9 @@ def _unusable_refs(spec: EvolveSpec) -> List[str]:
                     f"{field}: `{ref}` is on PATH but a worker runs isolated, so an "
                     f'interactive login does not carry over. Set "isolate": false '
                     f"to use the signed-in CLI -- {remedy}")
+    mismatch = _evoskill_edits_reflector_warning(spec)
+    if mismatch and mismatch not in out:
+        out.append(mismatch)
     return out
 
 
@@ -2329,6 +2984,7 @@ def _plan_payload(comp, spec: EvolveSpec, *,
     hard_errors.extend(_missing_cli_messages(spec))
     hard_errors.extend(_placeholder_messages(spec))
     hard_errors.extend(_bare_opencode_gateway_messages(spec))
+    hard_errors.extend(_dsh_plugin_package_messages(spec))
     est = estimate(comp, usd_per_call=usd_per_call)
     budget_warn = budget_round_overshoot_warning(est, budget_usd, usd_per_call)
     if budget_warn and budget_warn not in warnings:
@@ -2406,12 +3062,112 @@ def _plan_agent_line(spec: Dict[str, Any]) -> Optional[str]:
     return line
 
 
-def _first_failed_probe_next(probe: Mapping[str, Any]) -> str:
-    """The repair action from the first refused probe row (#1093)."""
-    for row in probe.get("rows") or []:
-        if row.get("state") == "failed" and row.get("next"):
-            return str(row["next"])
-    return "run `agentdescent doctor`, then re-run plan --probe"
+
+def _declared_cap(spec: Any) -> Tuple[bool, Optional[int]]:
+    """The call cap a spec already declares, for the advice (#1219).
+
+    An explicit ``--max-calls`` in ``next:`` wins over the spec's own knobs
+    (``runstore.py``: "an explicit run option is the sharper instruction"), so
+    naming the structural bound there silently raised a cap the user had
+    written down. ``(True, n)`` is ``evolve.max_calls``; ``(True, None)`` is a
+    priced dollar cap the advice cannot express in calls -- and it wins when a
+    spec declares both, because an explicit flag replaces the whole
+    ``CallLimit``. ``(False, None)`` means the spec declares neither and the
+    bound is still the advice.
+    """
+    evolve = getattr(spec, "evolve", None)
+    knobs = evolve if isinstance(evolve, dict) else {}
+    # The dollar pair is checked first: an explicit `--max-calls` replaces the
+    # spec's whole `CallLimit` (`overrides["call_limit"]`, `runstore.py`), so
+    # advising one for a spec that also declares `max_usd` + `usd_per_call`
+    # would drop that dollar cap. The spec governs; no flag is advised.
+    if knobs.get("max_usd") is not None and knobs.get("usd_per_call") is not None:
+        return True, None
+    calls = knobs.get("max_calls")
+    if isinstance(calls, (int, float)) and not isinstance(calls, bool):
+        return True, int(calls)
+    return False, None
+
+
+def _advised_cap(calls: Any, declared: Optional[Tuple[bool, Optional[int]]],
+                 enforced: Optional[int]) -> Tuple[Optional[int], bool]:
+    """``(the call cap the advice names, whether the ceiling lowered it)``.
+
+    Three numbers compete for the one ``--max-calls`` the advice can print: the
+    structural bound (``estimate.agent_calls_upper_bound``), the cap the spec
+    already declares (#1219: never raise a user's own number) and the operator
+    ceiling ``AGENTDESCENT_MAX_CALLS``, which ``runstore.launch`` clamps every
+    run to and which the MCP ``start`` spends per Ticket (#1082, #1252). The
+    smallest wins: a larger number is one the first run following the advice
+    will not honour.
+
+    ``None`` means the advice has no number of its own -- the ``<N>``
+    placeholder when nothing bounds the run. A declared *dollar* cap is the
+    other such case: the advice prints no ``--max-calls`` at all for it (an
+    explicit flag would replace the whole ``CallLimit`` and drop that cap), so
+    it also gets no call warning.
+    """
+    declared_flag, declared_calls = declared or (False, None)
+    if declared_flag and declared_calls is None:
+        return None, False
+    bound = (int(calls) if isinstance(calls, (int, float))
+             and not isinstance(calls, bool) and calls > 0 else None)
+    number = bound
+    if declared_flag:
+        number = (declared_calls if bound is None
+                  else min(bound, declared_calls))
+    if enforced is None:
+        return number, False
+    if number is None or enforced < number:
+        return int(enforced), True
+    return number, False
+
+
+def _ceiling_warning(enforced: int, calls: Any) -> str:
+    """The ``warning:`` naming the cap the operator ceiling enforces (#1252).
+
+    One sentence for both surfaces: ``--json.warnings`` carries it and the human
+    form prints it as ``warning: …`` on stderr, like every other plan warning.
+    """
+    line = (f"{runstore.OPERATOR_MAX_CALLS_ENV}={enforced} caps this run at "
+            f"{enforced} call{'s' if enforced != 1 else ''}")
+    if isinstance(calls, (int, float)) and not isinstance(calls, bool) and calls > 0:
+        line += f"; the plan estimates {int(calls)}"
+    return line
+
+
+def _capped_evolve_next(spec_path: str, calls: Any, *,
+                        already_probed: bool = False,
+                        extra_flags: str = "",
+                        declared: Optional[Tuple[bool, Optional[int]]] = None,
+                        enforced: Optional[int] = None) -> str:
+    """The first-run ``next:`` line: preflight, then evolve with a per-call cap.
+
+    #1201 / #1217: a new user or host following ``next`` must see
+    ``plan --probe`` (unless this invocation already probed) and
+    ``evolve --max-calls N``, with N from the plan's own
+    ``agent_calls_upper_bound``. ``<N>`` is the placeholder when no
+    bound is known yet (the default demo footer has no user estimate).
+
+    #1219: when the spec declares its own cap, the advice may not raise it --
+    ``min(bound, declared)``, or no flag at all for a dollar cap the command
+    line cannot express in calls.
+
+    #1252: ``enforced`` is the operator ceiling the run will be clamped to, so
+    the advice may not name a number above it either (``_advised_cap``).
+    """
+    declared_flag, declared_calls = declared or (False, None)
+    if declared_flag and declared_calls is None:
+        cap = ""
+    else:
+        number, _ = _advised_cap(calls, declared, enforced)
+        cap = (f" --max-calls {number}" if number is not None
+               else " --max-calls <N>")
+    evolve = f"agentdescent evolve {spec_path}{extra_flags}{cap}"
+    if already_probed:
+        return evolve
+    return (f"agentdescent plan {spec_path} --probe{extra_flags}, then "
+            f"{evolve}")
 
 
 def _print_plan(payload: Dict[str, Any], *, spec_path: str,
@@ -2558,30 +3314,78 @@ def cmd_plan(a: argparse.Namespace) -> int:
         else:
             print(f"error: {e}", file=sys.stderr)
         return 2
-    if not a.json and not payload.get("ok", True):
+    if not payload.get("ok", True):
         # A hard check failed (too few tasks, missing CLI, placeholder): same
         # human `error: ...` line on stderr as a spec that does not compile (#553).
-        print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
+        # Placeholder / bare-opencode refusals also name the repair in `next`
+        # so following it is not a second dead end (#1360).
+        plan_next = _plan_failed_next(
+            a.spec, spec.to_dict(), payload.get("error") or "")
+        if plan_next:
+            payload["next"] = plan_next
+        if not a.json:
+            print(f"error: {payload.get('error', 'plan failed')}", file=sys.stderr)
+            if payload.get("next"):
+                print(f"next: {payload['next']}")
+            return 2
+    # #1252: `evolve` will not spend more than the operator ceiling, so the
+    # advice may not name a cap above it. Read it before the opt-in probe: a
+    # ceiling `evolve` refuses is not worth a paid call to discover.
+    try:
+        enforced = runstore.operator_max_calls()
+    except runstore.RunStoreError as e:
+        # A malformed ceiling is the config answer `evolve` would raise, not a
+        # traceback out of `plan` -- the same `{"ok": false, "error": …}` a spec
+        # that does not compile already gets (#551).
+        if a.json:
+            _out({"ok": False, "error": str(e)}, as_json=True)
+        else:
+            print(f"error: {e}", file=sys.stderr)
         return 2
     probe = _probe_if_asked(a, spec) if payload.get("ok", True) else None
-    # Default next is evolve; a refused probe replaces it with the repair
-    # action so a reader (or a host following `next`) does not start a run
-    # that cannot work (#1093). `ok` stays about the plan/spec itself.
-    next_line = f"agentdescent evolve {a.spec}"
-    # Keep an ad-hoc `--algorithm` / `--param` override in the suggested
-    # command: it lives in memory, not in the spec file.
+    # Default next names the preflight and the per-call cap (#1217);
+    # a refused probe replaces it with the repair action so a reader
+    # (or a host following `next`) does not start a run that cannot
+    # work (#1093), and flips `ok` too (#1175) -- see below.
+    extra_flags = ""
     if getattr(a, "algorithm", None):
-        next_line += f" --algorithm {a.algorithm}"
+        # Keep an ad-hoc `--algorithm` / `--param` override in the
+        # suggested command: it lives in memory, not in the spec file.
+        extra_flags += f" --algorithm {a.algorithm}"
         for param in getattr(a, "param", None) or []:
-            next_line += f" --param {param}"
+            extra_flags += f" --param {param}"
+    calls = (payload.get("estimate") or {}).get("agent_calls_upper_bound")
+    declared = _declared_cap(spec)
+    # The human form and `--json` carry the same warning list; say which number
+    # the ceiling enforces only when it lowers what the advice would name.
+    if _advised_cap(calls, declared, enforced)[1]:
+        payload["warnings"].append(_ceiling_warning(enforced, calls))
+    next_line = _capped_evolve_next(
+        a.spec, calls, already_probed=False, extra_flags=extra_flags,
+        declared=declared, enforced=enforced)
     then_line = None
+    probe_refused = False
     if probe is not None:
         payload["probe"] = probe
         payload["ready"] = bool(probe.get("ok", True))
         if not payload["ready"]:
-            next_line = _first_failed_probe_next(probe)
+            # One refusal contract on every surface (#1175): a probe that
+            # cannot work is not `ok` either, so the CLI and the MCP `plan`
+            # tool print the same `ok`/`ready` pair and a host reading either
+            # key reaches the same verdict. The plan itself parsed, but the
+            # run it describes cannot start; the exit code stays 1, which is
+            # the config answer `evolve`'s first call would have taken.
+            payload["ok"] = False
+            probe_refused = True
+            next_line = first_failed_next(probe)
             payload["next"] = next_line
             then_line = f"agentdescent plan {a.spec} --probe"
+        else:
+            # This invocation already probed; `next:` is the capped evolve
+            # only (#1217). A refusal keeps the repair + `then:` above.
+            next_line = _capped_evolve_next(
+                a.spec, calls, already_probed=True, extra_flags=extra_flags,
+                declared=declared, enforced=enforced)
     # `--baseline-sample` spends real calls, so it runs last: a broken spec or a
     # refused probe must not first pay for N rollouts (#1113). The sample's own
     # call count is printed before the first one; it is opt-in, and plain `plan`
@@ -2642,19 +3446,25 @@ def cmd_plan(a: argparse.Namespace) -> int:
                 payload["ready"] = False
                 if not forced:
                     refused_headroom = True
+    # #1217: `--json` carries the same `next` string the human form prints,
+    # including after a successful `--probe` (the capped evolve) and on a
+    # plain plan (probe, then the cap). A withheld quote, or a repair
+    # already stored for a refused probe / failed baseline, is left as-is.
+    if (payload.get("ok", True) and not refused_headroom
+            and not baseline_failed):
+        payload["next"] = next_line
     if a.json:
         _out(payload, as_json=True)
     else:
-        # The human form is the default; `--json` above is the machine form and
-        # stays exactly the object it always was (#919) when the probe is not
-        # asked. `ready` is added only when `--probe` ran.
+        # The human form is the default; `--json` above is the machine form.
+        # `ready` is added only when `--probe` ran.
         from .probe import probe_lines as _probe_lines
 
         _print_plan(payload, spec_path=a.spec, next_line=next_line,
                     probe_lines=(_probe_lines(probe) if probe is not None else None),
                     then_line=then_line, baseline_lines=baseline_lines,
                     refused_headroom=refused_headroom)
-    if not payload.get("ok", True):
+    if not payload.get("ok", True) and not probe_refused:
         return 2
     # A saturated seed is a config answer, like a refused probe: plan found the
     # run cannot learn anything, before the run store gained an entry (#1113).
@@ -2676,6 +3486,27 @@ def _warn_unusable(spec: EvolveSpec) -> None:
     for line in _unusable_refs(spec):
         print(f"warning: {line}", file=sys.stderr)
 
+
+def _warn_arm_reflector_mismatch(arms: List[Tuple[Optional[str], EvolveSpec]]) -> None:
+    """Warn on stderr when an arm's effective algorithm mismatches the demo reflector.
+
+    `plan` / `evolve` warn about the evoskill / <EDITS> demo reflector pairings
+    (#1389, #1394), but `tournament` and `campaign` run the same spec under
+    named algorithms and printed nothing, so an arm could score 0.000 because
+    of the pairing with no explanation (#1403). Each arm is checked with the
+    algorithm it actually runs. A named arm is prefixed `arm <name>:`; stderr
+    keeps `--json` stdout parseable.
+    """
+    seen = set()
+    for name, arm in arms:
+        line = _evoskill_edits_reflector_warning(arm)
+        if not line:
+            continue
+        text = f"arm {name}: {line}" if name else line
+        if text in seen:
+            continue
+        seen.add(text)
+        print(f"warning: {text}", file=sys.stderr)
 
 def _warn_budget_round(comp, budget_usd: Optional[float],
                        usd_per_call: Optional[float]) -> Optional[str]:
@@ -2712,6 +3543,15 @@ def cmd_evolve(a: argparse.Namespace) -> int:
     # Before create/launch: a missing --usd-per-call must not leave an orphan run
     # whose status later reads as "process ended without reporting" (#342).
     runstore.require_budget_pair(a.budget, a.usd_per_call)
+    # The run-level cap (#1166): refused here, before a run directory exists,
+    # with the field and the value named -- a bad flag is not a live run. The
+    # CLI passes its own hint: this caller can type the flag (#1196).
+    try:
+        build_call_limit(max_calls=getattr(a, "max_calls", None),
+                         max_usd=getattr(a, "max_usd", None),
+                         usd_per_call=a.usd_per_call, usd_hint=CLI_CAP_HINT)
+    except SpecError as e:
+        return _spec_error(a, e)
     # Same gate as plan / MCP start: missing CLI binary must not report started (#346).
     require_cli_on_path(spec)
     _warn_unusable(spec)
@@ -2721,7 +3561,10 @@ def cmd_evolve(a: argparse.Namespace) -> int:
         # The child composes again and rewrites `notes`, but only once it is up;
         # recording them here means `status` has them from the first poll (#414).
         rd.update_status(notes=comp.notes)
-        st = runstore.launch(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call)
+        st = runstore.launch(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call,
+                             max_calls=getattr(a, "max_calls", None),
+                             max_usd=getattr(a, "max_usd", None),
+                             user_max_calls=getattr(a, "max_calls", None))
         if not a.json:
             for line in comp.notes:
                 print(f"note: {line}", file=sys.stderr)
@@ -2730,7 +3573,10 @@ def cmd_evolve(a: argparse.Namespace) -> int:
              if a.json else f"{rd.run_id}  started (pid {st.pid})  {rd.path}", as_json=a.json)
         return 0
     try:
-        result = runstore.execute(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call)
+        result = runstore.execute(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call,
+                                  max_calls=getattr(a, "max_calls", None),
+                                  max_usd=getattr(a, "max_usd", None),
+                                  user_max_calls=getattr(a, "max_calls", None))
     except Exception as e:  # noqa: BLE001 - not BaseException: Ctrl-C stays loud
         return _run_failed(a, rd, e)
     st = rd.status()
@@ -2743,6 +3589,11 @@ def cmd_evolve(a: argparse.Namespace) -> int:
                "test_tasks": getattr(result, "test_tasks", 0),
                "select_tasks": getattr(result, "select_tasks", 0),
                "outcomes": result.outcomes(), "error": result.error, "dir": rd.path}
+    # Which limit fired, in the machine output too: `stop_reason` alone cannot
+    # tell the operator ceiling from the caller's own cap (#1190). Present only
+    # when set, so an uncapped payload keeps yesterday's bytes.
+    if st.stop_detail:
+        payload["stop_detail"] = st.stop_detail
     from .diagnose import SEED_SOLVED_HINT, seed_already_solved
     seed_solved = seed_already_solved(init, result.final_reward, result.stop_reason)
     if seed_solved:
@@ -2795,7 +3646,9 @@ def _run_failed(a: argparse.Namespace, rd: "runstore.RunDir", e: Exception) -> i
 def cmd_run(a: argparse.Namespace) -> int:
     """The body of a detached run; not for people."""
     rd = runstore.RunDir(a.run_dir)
-    result = runstore.execute(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call)
+    result = runstore.execute(rd, budget_usd=a.budget, usd_per_call=a.usd_per_call,
+                              max_calls=getattr(a, "max_calls", None),
+                              max_usd=getattr(a, "max_usd", None))
     return 0 if result.error is None else 1
 
 
@@ -2811,6 +3664,14 @@ def status_payload(run_id: Optional[str], *, store: Optional[str] = None,
             # invites `audit_status` to report an empty store as an answer.
             st["audit_store"] = rd.audit_path
         st["checkpoint"] = _checkpoint_summary(rd)
+        # Failed model calls (#1345). Read from result.json, not status.json,
+        # so the on-disk status shape stays what it was.
+        try:
+            failed_usage = _usage_failures(rd.result())
+        except Exception:  # noqa: BLE001 - status must still return the live line
+            failed_usage = None
+        if failed_usage:
+            st["usage"] = failed_usage
         return st
     return [st.to_dict() for st in runstore.list_runs(store=store)]
 
@@ -3064,23 +3925,99 @@ def _partial_show(rd: "runstore.RunDir", st: Any) -> Dict[str, Any]:
 
 
 def _refuse_plan_outside_write_dirs(payload: Dict[str, Any],
-                                   target: Optional[str]) -> None:
+                                    target: Optional[str],
+                                    written: Sequence[str] = (),
+                                    backup: Optional[str] = None) -> None:
     """Say so when the boundary would refuse the write ``apply_plan`` describes.
 
     ``show`` writes nothing, so it still renders the diff; what it must not do is
-    print a plan naming a file ``apply`` would then refuse (#1082).
+    print a plan naming a file ``apply`` would then refuse (#1082, #1188). The
+    check set is the one ``apply`` uses for a single-file artifact: the
+    destination, every path in ``written``, and the ``.bak-N`` slot when one
+    would be taken. A tree artifact gets the same set from ``_write_to`` called
+    with ``check_write``, which is the call ``apply`` makes for a tree.
     """
     plan = payload.get("apply_plan")
     if not target or not isinstance(plan, dict) or "error" in plan:
         return
-    guard = _operator_write_guard()
-    if guard is None:
-        return
     try:
-        guard(os.path.expanduser(target), "to")
+        _check_apply_paths(os.path.expanduser(target), list(written), backup,
+                           _operator_write_guard())
     except runstore.RunStoreError as e:
         payload["apply_plan"] = {"error": str(e)}
 
+
+
+def _usage_failures(result: Any) -> Optional[Dict[str, Any]]:
+    """Compact usage when a run made failed model calls (#1345).
+
+    Omitted on a healthy run so ``show`` / ``status`` keep the shape they
+    already had. ``tokens`` is prompt + completion, matching ``Usage``.
+    """
+    if result is None:
+        return None
+    usage = getattr(result, "usage", None)
+    if usage is None:
+        return None
+    try:
+        failures = int(getattr(usage, "failures", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if failures <= 0:
+        return None
+    try:
+        calls = int(getattr(usage, "calls", 0) or 0)
+    except (TypeError, ValueError):
+        calls = 0
+    try:
+        tokens = int(getattr(usage, "total_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        tokens = 0
+    return {"calls": calls, "failures": failures, "tokens": tokens}
+
+
+def _show_tree_spec(spec: EvolveSpec) -> Any:
+    """The ``TreeSpec`` the run loaded its tree with (#1427).
+
+    Rebuilt from the stored spec the way ``compose`` builds it, including the
+    algorithm's ``agg_config`` defaults when the spec names an algorithm. If
+    the algorithm can no longer be built, the spec's own ``agg_config`` decides.
+    """
+    from .evolvespec import _build_algorithm, _parse_algorithm, spec_tree_spec
+    ov = None
+    if spec.algorithm is not None:
+        try:
+            chosen = _parse_algorithm(spec)
+            if chosen is not None:
+                # A placeholder reflection model: some algorithms refuse to
+                # build without one, and building never calls it.
+                ov = _build_algorithm(chosen, spec, lambda *a, **k: "", [])
+        except Exception:  # noqa: BLE001 - show still diffs with the spec's own cap
+            ov = None
+    return spec_tree_spec(spec, ov)[0]
+
+
+_TREESPEC_API_ADVICE = ("Add them to TreeSpec(exclude=...) to declare them outside the "
+                        "artifact, or raise max_file_bytes.")
+
+
+def _show_diff_note(spec: EvolveSpec, e: Exception) -> str:
+    """Why `show` could not read the original, in terms a spec can act on (#1427)."""
+    msg = str(e)
+    if _TREESPEC_API_ADVICE in msg:
+        try:
+            cap = _show_tree_spec(spec).max_file_bytes
+        except Exception:  # noqa: BLE001
+            cap = None
+        fix = (f"Raise `agg_config.trust_region_chars` in the spec above the file's "
+               f"size" + (f" (the original is read with a per-file cap of {cap:,})"
+                          if cap else "")
+               + ", or split the file / move it out of the target "
+               "(TreeSpec(exclude=...) is Python-only).")
+        msg = msg.replace(_TREESPEC_API_ADVICE, fix)
+    return (f"could not read original {spec.target}: {msg}\n"
+            "The diff below is against an empty original, so unchanged files "
+            "may appear as newly added.")
 
 def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
                  max_chars: int = 40_000) -> Dict[str, Any]:
@@ -3090,6 +4027,10 @@ def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
     result = rd.result()
     payload: Dict[str, Any] = {"run_id": run_id, "state": st.state,
                                "stop_reason": st.stop_reason, "error": st.error}
+    # Same rule as `evolve --json` (#1190): name the cap only when one tripped,
+    # so a run that never hit a limit reports the shape it always had.
+    if st.stop_detail:
+        payload["stop_detail"] = st.stop_detail
     if result is None:
         # A failed, cancelled or still-running run has no artifact and no diff,
         # but what it did is on disk: the rounds that finished, the reflector
@@ -3109,6 +4050,11 @@ def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
                    select_tasks=getattr(result, "select_tasks", 0),
                    outcomes=result.outcomes(),
                    rounds=len(result.history))
+    # Failed model calls (#1345). Only when there were some, so a healthy
+    # run's payload is unchanged.
+    failed_usage = _usage_failures(result)
+    if failed_usage:
+        payload["usage"] = failed_usage
     # Reflector exceptions (#395). Only when there were some, so a healthy run's
     # payload is unchanged.
     perr = sum(h.propose_errors for h in result.history)
@@ -3154,22 +4100,51 @@ def show_payload(run_id: str, *, store: Optional[str] = None, diff: bool = True,
         return payload
     if spec.kind == "text":
         payload["rendered"] = result.rendered[:max_chars]
-        payload["apply_plan"] = _text_plan(os.path.expanduser(spec.target), result.rendered)
-        _refuse_plan_outside_write_dirs(payload, spec.target)
+        dest = os.path.expanduser(spec.target)
+        # Directory, symlink and non-regular refusals apply makes before it
+        # reads the destination (#1204, #755, #977, #1248). They run *before*
+        # `_text_plan`, because planning opens `dest`: a FIFO there blocked the
+        # preview forever instead of naming what to remove. Caught so the
+        # preview stays read-only and exits 0.
+        try:
+            _refuse_text_dest(run_id, dest)
+        except runstore.RunStoreError as e:
+            payload["apply_plan"] = {"error": str(e)}
+            return payload
+        plan = _text_plan(dest, result.rendered)
+        payload["apply_plan"] = plan
+        _refuse_plan_outside_write_dirs(
+            payload, dest, plan["written"],
+            _backup_slot(dest) if not plan["noop"] and os.path.exists(dest) else None)
         return payload
     payload["files"] = sorted(result.state)
     if diff:
         from .filetree import load_tree
         try:
-            before = load_tree(spec.target)
+            # Read the original the way the run did: the same TreeSpec
+            # `compose` builds, with the per-file cap following the spec's
+            # trust region (#1413). The library default (28,000) is below the
+            # shipped AgentDescent SKILL.md, so `show` could not read the
+            # original of a run on the shipped skill or plugin and diffed
+            # against an empty tree (#1427).
+            before = load_tree(spec.target, _show_tree_spec(spec))
         except Exception as e:  # noqa: BLE001 - the original may have moved
-            before, payload["diff_note"] = {}, f"could not read original {spec.target}: {e}"
+            before, payload["diff_note"] = {}, _show_diff_note(spec, e)
         payload["diff"] = _tree_diff(before, result.state)[:max_chars]
+        # The call `apply` makes for a tree, with only `dry_run` differing:
+        # `_write_to` checks the destination, every written leaf and the
+        # directory backup slot before it returns the plan (#1188).
+        dest = os.path.expanduser(spec.target)
         try:
-            payload["apply_plan"] = result.write_to(os.path.expanduser(spec.target), dry_run=True)
+            # Same refusal apply makes before `_write_to` (#1204): a symlink
+            # root is never dereferenced. `_write_to` abspaths and would not
+            # see it.
+            _refuse_dest_link(dest, dest)
+            payload["apply_plan"] = result._write_to(
+                dest, dry_run=True,
+                check_write=_operator_write_guard())
         except Exception as e:  # noqa: BLE001
             payload["apply_plan"] = {"error": str(e)}
-        _refuse_plan_outside_write_dirs(payload, spec.target)
     return payload
 
 
@@ -3209,6 +4184,10 @@ def cmd_show(a: argparse.Namespace) -> int:
             print(line)
     if "rendered" in payload:
         print("\n" + payload["rendered"])
+    # The diff below is against an empty tree when the original could not be
+    # read, so say so before it; only `--json` / MCP carried this (#1427).
+    if payload.get("diff_note"):
+        print("\nnote: " + payload["diff_note"])
     if payload.get("diff"):
         print("\n" + payload["diff"])
     elif "files" in payload:
@@ -3325,6 +4304,27 @@ def resolve_apply_dest(to: Optional[str], install_to: Optional[str], *,
     return resolved_install if install_to else to
 
 
+def _grok_bot_skill_files(rels) -> List[str]:
+    """Every file of the skill(s) a grok-bot user-skill hint should list (#1425).
+
+    The hint used to list only ``SKILL.md`` files, so a ``skill_dir`` whose
+    learned change lives in ``references/rules.md`` (or an evoskill-induced
+    ``references/<slug>.md``) was saved to Grok Bot without what it learned.
+    List all files, except a library's own top-level ``spec.json`` /
+    ``cases.jsonl``, which a host install does not treat as skill files
+    (#1405, #1409). ``.git`` / ``__pycache__`` entries are left out.
+    """
+    out = []
+    for rel in rels:
+        parts = rel.replace(os.sep, "/").split("/")
+        if any(p in (".git", "__pycache__") for p in parts):
+            continue
+        if len(parts) == 1 and parts[0] in ("spec.json", "cases.jsonl"):
+            continue
+        out.append(rel)
+    return sorted(out)
+
+
 def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                             source: Optional[str] = None,
                             store: Optional[str] = None,
@@ -3348,6 +4348,7 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             paths = [src]
         else:
             rels: List[str] = []
+            found: List[str] = []
             for dirpath, dirnames, filenames in os.walk(src):
                 dirnames[:] = sorted(
                     d for d in dirnames
@@ -3355,8 +4356,15 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
                     and not os.path.islink(os.path.join(dirpath, d)))
                 for fname in sorted(filenames):
                     full = os.path.join(dirpath, fname)
-                    if fname == "SKILL.md" and not os.path.islink(full):
-                        rels.append(os.path.relpath(full, src))
+                    if os.path.islink(full):
+                        continue
+                    rel = os.path.relpath(full, src)
+                    found.append(rel)
+                    if fname == "SKILL.md":
+                        rels.append(rel)
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(found)
             paths = [os.path.join(src, rel) for rel in sorted(rels)] or [src]
         return "\n".join([
             f"grok-bot does not allow direct writes ({user_dir} is read-only). "
@@ -3375,7 +4383,10 @@ def _grok_bot_apply_message(*, run_id: Optional[str] = None,
             rels = sorted(
                 k for k in result.state
                 if k == "SKILL.md" or k.endswith("/SKILL.md"))
-            if not rels:
+            if rels:
+                # #1425: list every file of the skill(s), not only SKILL.md.
+                rels = _grok_bot_skill_files(result.state)
+            else:
                 rels = sorted(result.state)
             stage_target = stage_dir
             paths = [os.path.join(stage_dir, rel.replace("/", os.sep)) for rel in rels]
@@ -3426,6 +4437,161 @@ def _operator_write_guard() -> Optional[Callable[[str, str], Any]]:
     return check_write
 
 
+def _skill_dir_install_dest(run_id: Optional[str], dest: str, *,
+                           store: Optional[str] = None) -> str:
+    """Put a ``skill_dir`` run under its own name inside an ``--install-to`` root (#1406).
+
+    ``--install-to`` names a host skills root, and a host finds a skill as
+    ``<skills root>/<name>/SKILL.md``. A ``skill_library`` tree's keys already
+    start with ``<skill>/``, but a ``skill_dir`` tree's keys are relative to the
+    skill directory itself (``SKILL.md``, ``references/...``), so writing them
+    under the root put ``SKILL.md`` at ``<skills root>/SKILL.md``, where no host
+    looks for it, and a second skill_dir install overwrote the first. Append the
+    target directory's basename for that kind only. ``--to`` keeps writing the
+    skill's contents into the directory the user named. A run that cannot be
+    read is left alone so ``apply_payload`` reports it as before.
+    """
+    if not run_id:
+        return dest
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return dest
+    if spec.kind != "skill_dir":
+        return dest
+    name = os.path.basename(os.path.normpath(os.path.expanduser(str(spec.target))))
+    if not name or name in (os.curdir, os.pardir, os.sep):
+        return dest
+    return os.path.join(dest, name)
+
+
+def _top_level_spec_kind(src: str) -> Optional[str]:
+    """``kind`` of a top-level ``spec.json`` that is an AgentDescent spec, else None."""
+    path = os.path.join(src, "spec.json")
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return None
+    kind = obj.get("kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _from_host_install(source: str, dest: str) -> Tuple[str, Tuple[str, ...]]:
+    """Apply the host-install rules of ``apply <run_id> --install-to`` to ``--from`` (#1409).
+
+    ``campaign`` keeps no run id, so its result is installed with
+    ``apply --from <artifact>``. That branch returned before the
+    ``--install-to`` adjustments for stored runs: a ``skill_dir`` artifact was
+    written flat into the host skills root (#1406), and a ``skill_library``
+    artifact copied the library's own top-level ``spec.json`` (#1405) and its
+    ``cases.jsonl`` eval data next to the skills. ``--from`` has no stored
+    spec, so the artifact directory is classified from its contents: a root
+    ``SKILL.md`` is one skill (``skill_dir``); otherwise a top-level
+    ``spec.json`` naming ``kind: skill_library``, or no root ``SKILL.md`` with
+    at least two ``*/SKILL.md`` children, is a library. Anything else is left
+    as it was.
+    """
+    src = os.path.abspath(os.path.expanduser(source))
+    if os.path.islink(src) or not os.path.isdir(src):
+        return dest, ()
+    spec_kind = _top_level_spec_kind(src)
+    if os.path.isfile(os.path.join(src, "SKILL.md")):
+        name = os.path.basename(os.path.normpath(src))
+        if not name or name in (os.curdir, os.pardir, os.sep):
+            return dest, ()
+        return os.path.join(dest, name), ()
+    if spec_kind == "skill_library" or (
+            spec_kind is None and count_library_skills(src) >= 2):
+        skip = ["cases.jsonl"]
+        if spec_kind == "skill_library":
+            skip.append("spec.json")
+        return dest, tuple(skip)
+    return dest, ()
+
+
+def _refuse_text_host_install(install_to: str, what: str, *,
+                             cli_flags: bool) -> None:
+    """Refuse a single text artifact bound for an ``--install-to`` root (#1411).
+
+    ``--install-to`` names a host skills root (a directory of skills). A text
+    artifact is one file, so when the skills root did not exist yet the text
+    writer created it as a regular file (``~/.codex/skills`` holding the
+    prompt), and every later skill install into that host failed with "is a
+    file, not a directory". When the root already existed as a directory the
+    text-destination refusal fired, so the outcome depended on whether the host
+    had been used. Refuse either way, before anything is written.
+    """
+    if cli_flags:
+        raise runstore.RunStoreError(
+            f"{what} a single text artifact, and --install-to {install_to!r} "
+            "names a host skills root, which holds skill directories, not a "
+            "text file; pass --to FILE to write it to a file, or read it with "
+            "`show`")
+    raise runstore.RunStoreError(
+        f"{what} a single text artifact, and install_to {install_to!r} "
+        "names a host skills root, which holds skill directories, not a "
+        "text file; pass to=FILE to write it to a file, or read it with show")
+
+
+def _run_is_text_artifact(run_id: Optional[str], *,
+                          store: Optional[str] = None) -> Optional[str]:
+    """The resolved id when ``run_id`` names a run whose result is one text file."""
+    if not run_id:
+        return None
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return None
+    return rid if spec.kind in ("text", "policy_slot") else None
+
+
+def _run_kind_is_plugin(run_id: Optional[str], *,
+                        store: Optional[str] = None) -> Optional[str]:
+    """The resolved id when ``run_id`` names a ``kind: plugin`` run."""
+    if not run_id:
+        return None
+    try:
+        rid = resolve_run_id(run_id, store=store) or run_id
+        spec = EvolveSpec.from_dict(runstore.get(rid, store=store).spec_dict())
+        kind = resolve_kind(spec.kind)
+    except Exception:  # noqa: BLE001 - apply_payload raises the run's own error
+        return None
+    return rid if kind == "plugin" else None
+
+
+def _refuse_plugin_host_install(install_to: str, rid: str, *,
+                                cli_flags: bool) -> None:
+    """Refuse a ``kind: plugin`` run bound for an ``--install-to`` root.
+
+    ``--install-to`` names a host skills root, a directory of skill folders. A
+    plugin run's tree is a whole host bundle (``config.toml`` and ``prompts/``
+    for Codex, ``command/`` for OpenCode, ``.claude-plugin/`` and ``hooks/`` for
+    Claude Code), whose keys are relative to the bundle root, not a skill. It
+    was written as it is into the skills root, exit 0: ``~/.codex/skills``
+    got ``config.toml`` and ``prompts/`` beside the host's skills. The Grok Bot
+    hint listed the same bundle files as files to save as a user skill. Plain
+    ``apply <run_id>`` writes the bundle back to its own target.
+    """
+    if cli_flags:
+        raise runstore.RunStoreError(
+            f"{rid} evolved a kind=plugin bundle, and --install-to {install_to!r} "
+            "names a host skills root, which holds skill directories, not a "
+            "plugin bundle; run `agentdescent apply " + rid + "` to write it back "
+            "to the plugin target, or pass --to <plugin dir>")
+    raise runstore.RunStoreError(
+        f"run {rid} evolved a kind=plugin bundle, and install_to {install_to!r} "
+        "names a host skills root, which holds skill directories, not a "
+        "plugin bundle; call apply with this run_id and no install_to to write "
+        "it back to the plugin target, or pass to=<plugin dir>")
+
+
 def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                       install_to: Optional[str] = None, source: Optional[str] = None,
                       store: Optional[str] = None, home: Optional[str] = None,
@@ -3442,6 +4608,28 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
     try:
         dest = resolve_apply_dest(to, install_to, home=home, notes=notes)
     except GrokBotInstallError:
+        # #1419: a single text artifact has no skill to save as a user skill.
+        # The grok-bot hint listed `<stage>/<internal state key>`, which the
+        # suggested `--to` never writes (it writes the stage path as a file).
+        # Refuse it like the other hosts do since #1411.
+        if source:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked or missing source keeps _grok_bot_apply_message's own error.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
+        else:
+            text_rid = _run_is_text_artifact(run_id, store=store)
+            if text_rid:
+                _refuse_text_host_install(
+                    install_to,
+                    f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                    cli_flags=cli_flags)
+            plugin_rid = _run_kind_is_plugin(run_id, store=store)
+            if plugin_rid:
+                _refuse_plugin_host_install(install_to, plugin_rid,
+                                            cli_flags=cli_flags)
         raise GrokBotInstallError(
             _grok_bot_apply_message(
                 run_id=run_id, source=source, store=store, home=home)) from None
@@ -3451,17 +4639,88 @@ def apply_with_target(run_id: Optional[str] = None, *, to: Optional[str] = None,
                 "--from needs --to/--install-to PATH (where to install the artifact)"
                 if cli_flags
                 else "from needs to/install_to PATH (where to install the artifact)")
+        if install_to:
+            src_path = os.path.abspath(os.path.expanduser(source))
+            # A symlinked source keeps apply_from_payload's own refusal.
+            if not os.path.islink(src_path) and os.path.isfile(src_path):
+                _refuse_text_host_install(
+                    install_to, f"--from {source} is" if cli_flags else f"from {source} is",
+                    cli_flags=cli_flags)
+        skip_top: Tuple[str, ...] = ()
+        if install_to:
+            dest, skip_top = _from_host_install(source, dest)
         return (apply_from_payload(source, to=dest, dry_run=dry_run, backup=backup,
-                                   check_write=check_write),
+                                   check_write=check_write, skip_top=skip_top),
                 notes, source)
+    if install_to and dest:
+        text_rid = _run_is_text_artifact(run_id, store=store)
+        if text_rid:
+            _refuse_text_host_install(
+                install_to,
+                f"{text_rid} evolved" if cli_flags else f"run {text_rid} evolved",
+                cli_flags=cli_flags)
+        plugin_rid = _run_kind_is_plugin(run_id, store=store)
+        if plugin_rid:
+            _refuse_plugin_host_install(install_to, plugin_rid,
+                                        cli_flags=cli_flags)
+        dest = _skill_dir_install_dest(run_id, dest, store=store)
+    host_install = bool(install_to and dest and not source)
     if not run_id:
         raise runstore.RunStoreError(
             "apply needs a run_id, or --from PATH --to/--install-to PATH"
             if cli_flags
             else "apply needs a run_id, or from PATH and to/install_to PATH")
     return (apply_payload(run_id, to=dest, store=store, dry_run=dry_run, backup=backup,
-                          check_write=check_write),
+                          check_write=check_write, host_install=host_install),
             notes, f"run {run_id}")
+
+
+def _refuse_text_dest(run_id: str, dest: str) -> None:
+    """Refuse a text destination ``apply`` would also refuse (#1204, #755, #977, #1248).
+
+    A directory cannot receive a single text artifact (the dry run used to
+    report it would write the directory, then apply traced back on
+    ``IsADirectoryError``), and a destination link is never dereferenced.
+    ``show_payload`` calls the same helper so the preview cannot drift from
+    the write; the message bytes are unchanged.
+
+    The third shape is anything ``open`` cannot treat as a file (#1248): a FIFO
+    blocks there until a writer appears -- forever, when none does -- and a
+    socket or a device fails with ``ENXIO``. Every surface plans the write by
+    opening the destination first, so the refusal has to come before that read.
+    """
+    if os.path.isdir(dest):
+        raise runstore.RunStoreError(
+            f"{run_id} evolved a single text artifact and {dest!r} is a "
+            "directory; pass --to FILE to write it to a file, or read it "
+            "with `show`")
+    _refuse_dest_link(os.path.dirname(os.path.abspath(dest)) or os.sep, dest)
+    _refuse_non_regular_text_dest(dest)
+
+
+def _refuse_non_regular_text_dest(dest: str) -> None:
+    """Refuse a text destination that exists as anything but a regular file (#1248).
+
+    ``_text_plan`` decides ``unchanged`` by opening ``dest``, so a FIFO at
+    ``target`` blocked ``show``, ``show --diff``, ``apply --dry-run`` and
+    ``apply`` before any refusal could run, and ``apply --from <file> --to
+    <fifo>`` blocked the same way with no text-destination refusal at all.
+
+    The rule is the one ``_refuse_blocked_leaf`` applies to a tree leaf -- skip
+    links (the link rule owns those, so its sentence cannot be pre-empted),
+    skip a missing path (apply creates it), and name the kind the caller has to
+    remove -- with the same sentence bytes, so one object type is named one way
+    on both writers.
+    """
+    if not os.path.lexists(dest) or os.path.islink(dest):
+        return
+    mode = os.lstat(dest).st_mode
+    if stat.S_ISREG(mode):
+        return
+    from .filetree import _entry_kind
+
+    raise runstore.RunStoreError(
+        f"cannot write {dest}: {dest!r} is {_entry_kind(mode)}")
 
 
 def _refuse_dest_link(top: str, path: str) -> None:
@@ -3490,9 +4749,42 @@ def _refuse_dest_link(top: str, path: str) -> None:
             "another --to")
 
 
+def _without_run_spec(result: Any, spec: EvolveSpec) -> Any:
+    """Drop the run's own ``spec.json`` from a ``skill_library`` tree bound for a host (#1405).
+
+    ``demo --kind skill_library --dir D`` keeps its spec at ``D/spec.json``, and
+    ``D`` is the library target, so the loader reads that spec as a library
+    file. Applying back to ``D`` leaves it where it was, but
+    ``--install-to <host>`` copied it into the host skills root
+    (``~/.codex/skills/spec.json``), next to the evolved skills, carrying the
+    demo directory's local absolute paths. Only a top-level ``spec.json`` whose
+    JSON names this run's own ``target`` is dropped; any other file stays.
+    """
+    import dataclasses
+
+    text = result.state.get("spec.json") if isinstance(result.state, dict) else None
+    if spec.kind != "skill_library" or not isinstance(text, str):
+        return result
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return result
+    if not isinstance(obj, dict) or not isinstance(obj.get("target"), str):
+        return result
+
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+    if _norm(obj["target"]) != _norm(str(spec.target)):
+        return result
+    state = {k: v for k, v in result.state.items() if k != "spec.json"}
+    return dataclasses.replace(result, state=state)
+
+
 def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str] = None,
                   dry_run: bool = False, backup: bool = True,
-                  check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                  check_write: Optional[Callable[[str, str], Any]] = None,
+                  host_install: bool = False) -> Dict[str, Any]:
     run_id = resolve_run_id(run_id, store=store) or run_id
     rd = runstore.get(run_id, store=store)
     result = rd.result()
@@ -3507,15 +4799,7 @@ def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str]
             "pass --to PATH to write the rule, or read it with `show`")
     dest = os.path.expanduser(to or spec.target)
     if spec.kind in ("text", "policy_slot"):
-        if os.path.isdir(dest):
-            # Same refusal for --dry-run and the real write: the dry run used to
-            # report it would write the directory, then apply traced back on
-            # IsADirectoryError (#755).
-            raise runstore.RunStoreError(
-                f"{run_id} evolved a single text artifact and {dest!r} is a "
-                "directory; pass --to FILE to write it to a file, or read it "
-                "with `show`")
-        _refuse_dest_link(os.path.dirname(os.path.abspath(dest)) or os.sep, dest)
+        _refuse_text_dest(run_id, dest)
         plan = _text_plan(dest, result.rendered)
         slot = (_backup_slot(dest)
                 if backup and not plan["noop"] and os.path.exists(dest) else None)
@@ -3556,6 +4840,8 @@ def apply_payload(run_id: str, *, to: Optional[str] = None, store: Optional[str]
         return {"written": [dest], "unchanged": [], "backup": saved, "noop": False,
                 "dest": dest}
     _refuse_dest_link(dest, dest)
+    if host_install:
+        result = _without_run_spec(result, spec)
     # `_write_to`'s plan has no way to say "dest did not exist", so a deleted
     # target came back as an ordinary `written`/`backup: []`/`noop: false` and
     # read like an in-place update; a recreated root is also the one case with
@@ -3602,7 +4888,8 @@ def _backup_slot(dest: str) -> str:
 
 def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                        backup: bool = True,
-                       check_write: Optional[Callable[[str, str], Any]] = None) -> Dict[str, Any]:
+                       check_write: Optional[Callable[[str, str], Any]] = None,
+                       skip_top: Sequence[str] = ()) -> Dict[str, Any]:
     """Install an artifact that lives on disk, not in the run store (#533).
 
     ``agentdescent campaign`` leaves its best artifact in a workspace copy and
@@ -3637,6 +4924,10 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
         except (OSError, UnicodeDecodeError) as e:
             raise runstore.RunStoreError(f"cannot read {src}: {e}") from None
         _refuse_dest_link(os.path.dirname(dest) or os.sep, dest)
+        # `_text_plan` opens `dest` to decide `unchanged`, so a FIFO there
+        # blocked this surface before any refusal ran (#1248). Same rule and
+        # same sentence as `apply <run_id>`; a directory is refused above.
+        _refuse_non_regular_text_dest(dest)
         plan = _text_plan(dest, rendered)
         slot = (_backup_slot(dest)
                 if backup and not plan["noop"] and os.path.exists(dest) else None)
@@ -3682,9 +4973,16 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
         which follows the link and wrote the target's bytes into ``--to``.
         Dest walks keep ``refuse_symlinks=False`` so a pre-existing link in
         ``--to`` is left alone (and not listed as ``extra``).
+
+        ``refuse_symlinks`` also bounds the source tree to regular files
+        (#1246): a FIFO blocks in ``open`` for ever waiting for a peer, and a
+        socket or device cannot be read at all, so no planned path may be one.
+        Only the ``--from`` walk opts in; a dest walk leaves such an entry
+        alone, exactly as it leaves a link alone.
         """
         out: List[str] = []
         links: List[str] = []
+        special: List[str] = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
             for d in list(dirnames):
@@ -3698,8 +4996,18 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
                 if os.path.islink(full):
                     links.append(rel)
-                else:
-                    out.append(rel)
+                    continue
+                if refuse_symlinks:
+                    # One lstat, no open: the mode alone decides, so a FIFO is
+                    # classified without a reader to block on.
+                    try:
+                        mode = os.lstat(full).st_mode
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(mode):
+                        special.append(f"{rel!r} is {_entry_kind(mode)}")
+                        continue
+                out.append(rel)
         if refuse_symlinks and links:
             shown = ", ".join(links[:5]) + ("…" if len(links) > 5 else "")
             raise runstore.RunStoreError(
@@ -3707,6 +5015,13 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                 "(would dereference into real files). Remove the links or replace "
                 "them with real files, matching apply <run_id> which never "
                 "materialises symlinks.")
+        if refuse_symlinks and special:
+            shown = ", ".join(special[:5]) + ("…" if len(special) > 5 else "")
+            raise runstore.RunStoreError(
+                f"--from {root} contains a non-regular entry ({shown}); refuse to "
+                "apply (a pipe blocks in open until a peer appears and a device or "
+                "socket cannot be read). Remove it or replace it with a real file, "
+                "matching apply <run_id> which materialises regular files only.")
         return out
 
     def _same(a_path: str, b_path: str) -> bool:
@@ -3722,6 +5037,8 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
             return False
 
     planned = _files(src, refuse_symlinks=True)
+    if skip_top:
+        planned = [rel for rel in planned if rel not in skip_top]
     unchanged = [rel for rel in planned
                  if _same(os.path.join(src, rel), os.path.join(dest, rel))]
     changed = [rel for rel in planned if rel not in set(unchanged)]
@@ -3733,9 +5050,9 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
                             "source": src, "dest": dest}
     # Every leaf, before the backup is taken: a link planted in --to must not
     # redirect the `.bak-N` copy either, or the backup holds the target's
-    # bytes inside a directory host scanners read (#977).
-    for rel in changed:
-        _refuse_dest_link(dest, os.path.join(dest, rel.replace("/", os.sep)))
+    # bytes inside a directory host scanners read (#977). The funnel below owns
+    # that rule now (`_refuse_link_in_dest`, #1230), so this surface and
+    # `apply <run_id>` name the same block with the same sentence.
     slot = (_file_tree_backup_path(dest)
             if backup and not plan["noop"] and os.path.isdir(dest) else None)
     _check_apply_paths(dest, [os.path.join(dest, rel.replace("/", os.sep))
@@ -3754,13 +5071,22 @@ def apply_from_payload(source: str, *, to: str, dry_run: bool = False,
             os.makedirs(os.path.dirname(out), exist_ok=True)
         except OSError as e:
             raise _cannot_write(out, e) from None
-        # Source entries are guaranteed non-links by `_files`; still refuse to
-        # follow if the tree changed under us.
+        # Source entries are guaranteed non-links and regular by `_files`;
+        # still refuse to follow or block if the tree changed under us.
         src_path = os.path.join(src, rel.replace("/", os.sep))
         if os.path.islink(src_path):
             raise runstore.RunStoreError(
                 f"--from {src} contains symlink(s) ({rel}); refuse to apply "
                 "(would dereference into real files)")
+        try:
+            mode = os.lstat(src_path).st_mode
+        except OSError as e:
+            raise _cannot_write(src_path, e) from None
+        if not stat.S_ISREG(mode):
+            raise runstore.RunStoreError(
+                f"--from {src} contains a non-regular entry ({rel!r} is "
+                f"{_entry_kind(mode)}); refuse to apply (a pipe blocks in open "
+                "until a peer appears and a device or socket cannot be read)")
         try:
             shutil.copy2(src_path, out)
         except OSError as e:
@@ -3861,7 +5187,7 @@ def cmd_snapshot_eval(a: argparse.Namespace) -> int:
     spec = load_spec(a.spec)
     report = evaluate_snapshot_spec(snap, spec)
     payload = report.to_dict()
-    payload["ok"] = True
+    payload["ok"] = not report.failed
     _out(payload, as_json=True)
     return 0 if not report.failed else 1
 
@@ -3899,9 +5225,21 @@ def cmd_snapshot_apply(a: argparse.Namespace) -> int:
     return 0
 
 
+def _print_status_or_json(st: "runstore.RunStatus", a: argparse.Namespace) -> None:
+    """The one-line status, or under ``--json`` the status object MCP returns.
+
+    ``--json`` is accepted on every verb, but ``cancel`` and ``resume`` printed
+    the human line regardless, so a script reading stdout got no JSON.
+    """
+    if getattr(a, "json", False):
+        _out(st.to_dict(), as_json=True)
+    else:
+        print(_status_line(st))
+
+
 def cmd_cancel(a: argparse.Namespace) -> int:
     st = runstore.cancel(a.run_id, store=a.store)
-    print(_status_line(st))
+    _print_status_or_json(st, a)
     return 0
 
 
@@ -3923,13 +5261,16 @@ def cmd_resume(a: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001 - a warning must never block a resume
         pass
     st = runstore.resume(a.run_id, store=a.store, budget_usd=a.budget,
-                         usd_per_call=a.usd_per_call)
-    print(_status_line(st))
+                         usd_per_call=a.usd_per_call,
+                         caller_max_calls=getattr(a, "max_calls", None))
+    _print_status_or_json(st, a)
     return 0
 
 
 def _mcp_bit(info: Dict[str, Any]) -> str:
     """The ``mcp …`` fragment on a doctor host line, including a dead path."""
+    if info.get("mcp") == "broken" and info.get("mcp_error"):
+        return f"mcp broken: {info['mcp_error']}"
     if info.get("mcp") == "broken" and info.get("mcp_launcher"):
         return f"mcp broken: {info['mcp_launcher']} not found"
     return f"mcp {info['mcp']}"
@@ -4008,6 +5349,8 @@ def _algorithm_card_text(card: Dict[str, Any]) -> str:
         lines.append(f"  source:      {card['source']}")
     if card["doc"]:
         lines.append(f"  docs:        docs/{card['doc']}")
+    if card.get("run"):
+        lines.append(f"  run:         {card['run']}")
     lines.append("  params (spec: \"algorithm\": {\"name\": \"%s\", \"params\": {...}}):"
                  % card["name"])
     if not card["params"]:
@@ -4778,8 +6121,10 @@ def algorithms_run_payload(
     except ValueError as e:      # kind mismatch / bad --param
         return {"ok": False, "error": str(e), "_stage": "pre"}
     # Once the spec is on disk, a failed plan's next step is to fix it and
-    # re-plan -- never `evolve` on a spec plan just refused (#694).
-    retry_line = f"agentdescent plan {out}"
+    # re-plan with the same preflight the successful path already names
+    # (#694, #1299) -- never `evolve` on a spec plan just refused. A
+    # placeholder / bare-opencode refusal names the --model / --base-url
+    # repair instead of only `plan --probe` (#1360).
     try:
         spec = load_spec(out)
         payload = plan_payload(spec, usd_per_call=usd_per_call)
@@ -4789,7 +6134,9 @@ def algorithms_run_payload(
         # init's notes/warnings (the .bak-N of an overwritten spec, #725) are
         # kept here too: a failed plan is the usual reason to re-run (#749).
         return {"ok": False, "error": err, "spec": out, "spec_path": out,
-                "next": retry_line,
+                "next": _failed_plan_retry_line(out, _spec, err),
+                "_data_repair": _data_repair_step(_spec, err),
+                "_call_false_repair": _call_false_repair_step(out, _spec, err),
                 "warnings": [t for k, t in report if k == "warning"],
                 "notes": [t for k, t in report if k == "note"],
                 "_stage": "plan", "_report": report}
@@ -4799,8 +6146,29 @@ def algorithms_run_payload(
     obj["providers_config"] = providers_out
     obj["warnings"] = list(payload.get("warnings") or []) + [
         t for k, t in report if k == "warning"]
-    obj["notes"] = [t for k, t in report if k == "note"]
-    obj["next"] = f"agentdescent evolve {out}" if ok else retry_line
+    # Plan notes belong in the --json / algorithm_spec object the same way
+    # warnings already do; overwriting with init's report dropped the
+    # algorithm/layout/validity notes human output already prints and
+    # claims "--json lists" (#1368).
+    notes = list(payload.get("notes") or [])
+    for t in (t for k, t in report if k == "note"):
+        if t not in notes:
+            notes.append(t)
+    obj["notes"] = notes
+    if ok:
+        # #1201: the line a user follows names the preflight and the per-call
+        # cap `docs/start.md` documents, at the plan's own upper bound -- the
+        # bare `evolve <spec>` was the one path that named neither.
+        calls = (payload.get("estimate") or {}).get("agent_calls_upper_bound")
+        obj["next"] = _capped_evolve_next(
+            out, calls, declared=_declared_cap(spec))
+    else:
+        obj["next"] = _failed_plan_retry_line(
+            out, spec.to_dict(), payload.get("error") or "")
+        obj["_data_repair"] = _data_repair_step(
+            spec.to_dict(), payload.get("error") or "")
+        obj["_call_false_repair"] = _call_false_repair_step(
+            out, spec.to_dict(), payload.get("error") or "")
     obj["_stage"] = "done"
     obj["_report"] = report
     obj["_plan"] = payload
@@ -4830,15 +6198,26 @@ def _cmd_algorithms_run(a: argparse.Namespace) -> int:
     if getattr(a, "probe", False) and stage == "done" and ok:
         # The same preflight `plan --probe` runs, on the spec this verb just
         # wrote: one call, before the `evolve` it recommends (#1048).
-        probe = _probe_if_asked(a, load_spec(obj["spec_path"]))
+        spec = load_spec(obj["spec_path"])
+        probe = _probe_if_asked(a, spec)
         obj["probe"] = probe
-        # `ok` stays about the written plan; `ready` is whether evolve can
-        # start. A refused probe also replaces `next` so a host does not
-        # follow it into a run that cannot work (#1093).
+        # The one refusal contract (#1175): `ok: false`, `ready: false` and
+        # `next` as the repair, identical to `plan --probe` and the MCP `plan`
+        # tool. The written plan is fine, but the run it recommends cannot
+        # start, so a host reading either key refuses it. The exit code stays
+        # 1 (a config answer, not the spec error that exits 2).
         obj["ready"] = bool(probe.get("ok", True))
         if not obj["ready"]:
-            obj["next"] = _first_failed_probe_next(probe)
+            obj["ok"] = False
+            obj["next"] = first_failed_next(probe)
             then_line = f"agentdescent plan {obj['spec_path']} --probe"
+        else:
+            # This invocation already probed; `next:` is the capped evolve
+            # only, same as `plan --probe` (#1217, #1301).
+            calls = (obj.get("estimate") or {}).get("agent_calls_upper_bound")
+            obj["next"] = _capped_evolve_next(
+                obj["spec_path"], calls, already_probed=True,
+                declared=_declared_cap(spec))
     if as_json:
         # Exactly one JSON object on stdout for success and error (#674).
         _out(_public(obj), as_json=True)
@@ -4860,7 +6239,7 @@ def _cmd_algorithms_run(a: argparse.Namespace) -> int:
         # error: once — but do not re-print matching plan warnings below.
         print(f"error: {err}", file=sys.stderr)
         printed.add(err)
-        print(f"next: fix {out}, then {obj['next']}")
+        _print_algorithms_run_failed_next(out, obj["next"])
         return 2
     payload = obj["_plan"]
     printed = _print_init_report(report)
@@ -4872,7 +6251,7 @@ def _cmd_algorithms_run(a: argparse.Namespace) -> int:
             printed.add(w)
         err = payload.get("error", "plan failed")
         print(f"error: {err}", file=sys.stderr)
-        print(f"next: fix {out}, then {obj['next']}")
+        _print_algorithms_run_failed_next(out, obj["next"])
         return 2
     # Same human form as `plan`: init's `wrote ...` lines above, then the plan
     # summary with `next:` last -- never the JSON document (#919).
@@ -4974,6 +6353,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         if a.dry_run:
             est = estimate_campaign(spec, sessions=a.sessions,
                                     rounds=a.rounds, algorithm=a.algorithm)
+            from .campaign import _arm as _campaign_arm
+            _warn_arm_reflector_mismatch([(
+                None, _campaign_arm(spec, str(spec.target), index=0,
+                                    algorithm=a.algorithm, rounds=a.rounds))])
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -4988,6 +6371,10 @@ def cmd_campaign(a: argparse.Namespace) -> int:
             workdir=a.workdir, keep_ledgers=a.keep_ledgers)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    from .campaign import _arm as _campaign_arm
+    _warn_arm_reflector_mismatch([(
+        None, _campaign_arm(spec, str(spec.target), index=0,
+                            algorithm=a.algorithm, rounds=a.rounds))])
     # The campaign keeps no run id, so the way back to the user's file is
     # `apply --from` (#533). Print it ready to copy, dry-run first.
     original = os.path.abspath(os.path.expanduser(str(spec.target)))
@@ -5018,6 +6405,17 @@ def cmd_campaign(a: argparse.Namespace) -> int:
         print(f"  rm -rf {shlex.quote(report.workspace)}   when you are done")
     return 0 if report.stopped_reason != "error" else 1
 
+
+def _warn_tournament_arms(spec: EvolveSpec, a: argparse.Namespace) -> None:
+    from .tournament import _arm_spec
+
+    names = list(dict.fromkeys(str(name) for name in a.algorithm))
+    _warn_arm_reflector_mismatch([
+        (name, _arm_spec(spec, name, 0, rounds=a.rounds,
+                         max_seconds=a.max_seconds))
+        for name in names])
+
+
 def cmd_tournament(a: argparse.Namespace) -> int:
     """``agentdescent tournament`` -- run one spec under several algorithms."""
     from .tournament import estimate_tournament, run_tournament
@@ -5028,6 +6426,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             est = estimate_tournament(
                 spec, a.algorithm, seeds=a.seed or [0], rounds=a.rounds,
                 max_seconds=a.max_seconds)
+            _warn_tournament_arms(spec, a)
             if a.json:
                 _out(est, as_json=True)
             else:
@@ -5043,6 +6442,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
             keep_repos=a.keep)
     except (SpecError, ValueError) as e:
         return _spec_error(a, e)
+    _warn_tournament_arms(spec, a)
     if a.json:
         _out(report.to_dict(), as_json=True)
         return 0 if report.winner is not None else 1
@@ -5947,6 +7347,45 @@ def cmd_mcp(a: argparse.Namespace) -> int:
 # `--help`, the usage line, and unknown-verb ``choose from`` lists (#420, #886).
 _INTERNAL_COMMANDS = frozenset({"run"})
 
+#: What a first run needs, in the order the doc's Path A walks it (#1112).
+#: Every other verb keeps its top-level path *and* is grouped under `lab`; the
+#: grouping is additive, so this set only decides what the default `--help`
+#: advertises.
+DEFAULT_SURFACE = ("demo", "init", "plan", "evolve", "show", "apply",
+                   "doctor", "status", "lab", "mcp")
+
+#: The top-level ``--help`` epilog (#1174).  ``install`` and ``algorithms`` are
+#: advanced verbs since #1112, yet the first-run docs still walk a reader to
+#: both; this is a pointer to those two commands and the group, not a second
+#: listing, so ``DEFAULT_SURFACE`` and the usage line stay as #1112 left them.
+_HELP_EPILOG = """next steps:
+  agentdescent install <host>      wire the skill + MCP server into a host
+                                   (claude-code, dsh, codex, opencode, grok-bot)
+  agentdescent algorithms list     the named algorithms a spec can ask for
+                                   (show / run NAME PATH CASES)
+  agentdescent lab --help          every other verb"""
+
+
+class _CommandMount:
+    """Where :func:`_register_commands` places a verb (#1112).
+
+    Every verb is declared once; the top-level parser and the ``lab`` group
+    are two mounts of the same declarations. Mounting must not change an
+    argument, only which verbs the default ``--help`` advertises: an advanced
+    verb mounted at the top level gets no ``help``, so argparse prints no line
+    for it (the trick ``run`` has used since #420) while its parser is
+    unchanged and still parses. ``lab`` lists everything it holds.
+    """
+
+    def __init__(self, sub: "argparse._SubParsersAction", *, listed: bool):
+        self._sub = sub
+        self._listed = listed
+
+    def add_parser(self, name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        if not self._listed and name not in DEFAULT_SURFACE:
+            kwargs.pop("help", None)
+        return self._sub.add_parser(name, **kwargs)
+
 
 def _visible_choices(action: argparse.Action) -> List[Any]:
     """``action.choices`` without internal commands, in registration order."""
@@ -6035,10 +7474,12 @@ def _wants_json(argv: Sequence[str]) -> bool:
 
 def build_parser() -> argparse.ArgumentParser:
     p = _CliParser(prog="agentdescent",
-                                description="Evolve skills, agents, prompts, code and plugins "
-                                            "with a parallel, merge-based optimiser. "
-                                            "Path A: demo | doctor | init | plan | "
-                                            "evolve | apply; named cards: algorithms.")
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description="Evolve skills, agents, prompts, code and plugins\n"
+                                            "with a parallel, merge-based optimiser. Path A: demo |\n"
+                                            "doctor | init | plan | evolve | apply; named cards:\n"
+                                            "algorithms.",
+                                epilog=_HELP_EPILOG)
     p.add_argument("-V", "--version", action="version",
                    version=f"%(prog)s {_version()}",
                    help="print the AgentDescent version and exit")
@@ -6046,6 +7487,23 @@ def build_parser() -> argparse.ArgumentParser:
                                     "or $AGENTDESCENT_HOME/runs)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     sub = p.add_subparsers(dest="cmd", required=True)
+    _register_commands(_CommandMount(sub, listed=False), with_lab=True)
+    # Listing order is presentation only: every verb still parses above, this
+    # only prints the first-run path first (#1112).
+    order = {name: i for i, name in enumerate(DEFAULT_SURFACE)}
+    sub._choices_actions.sort(key=lambda action: order.get(action.dest, len(order)))
+    sub.metavar = "{" + ",".join(n for n in DEFAULT_SURFACE if n in sub.choices) + "}"
+    _accept_json_after_verb(sub)
+    return p
+
+
+def _register_commands(mount: "_CommandMount", *, with_lab: bool) -> None:
+    """Declare every verb once; :func:`build_parser` mounts it twice (#1112).
+
+    ``with_lab`` adds the ``lab`` group at the top of the advanced block; the
+    mount inside ``lab`` passes ``False`` so the group is not recursive.
+    """
+    sub = mount
 
     s = sub.add_parser("demo", help="build a complete example and run it, offline")
     s.add_argument("--dir", help="where to build it, and keep it "
@@ -6135,19 +7593,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--detach", action="store_true", help="return at once; poll with status")
     s.add_argument("--budget", type=float, help="stop after this many dollars (needs --usd-per-call)")
     s.add_argument("--usd-per-call", type=float, dest="usd_per_call")
+    s.add_argument("--max-calls", type=int, dest="max_calls", default=None,
+                   help=f"stop before the call that would exceed this many model "
+                        f"calls; the run ends 'done' with stop_reason={BUDGET_STOP} "
+                        f"(0 means no calls; exit code 0)")
+    s.add_argument("--max-usd", type=float, dest="max_usd", default=None,
+                   help="stop before the call that would exceed this many dollars "
+                        "(needs --usd-per-call)")
     s.set_defaults(fn=cmd_evolve)
 
     # The detached worker `evolve --detach` spawns (runstore: `python -m
     # agentdescent.cli run --run-dir <dir>`); not a user verb.  argparse does
     # not honour help=SUPPRESS on a sub-parser (it prints "==SUPPRESS==" and
     # keeps the name in the {...} list), so register it with no help at all
-    # -- no help line -- leave it out of the metavar below (#420), and strip
-    # it from unknown-verb ``choose from`` lists (#886).
+    # -- no help line, never in the usage metavar (#420), and strip it from
+    # unknown-verb ``choose from`` lists (#886).
     s = sub.add_parser("run", description="internal: the worker `agentdescent evolve "
                                           "--detach` starts; use `evolve` instead")
     s.add_argument("--run-dir", required=True, dest="run_dir")
     s.add_argument("--budget", type=float)
     s.add_argument("--usd-per-call", type=float, dest="usd_per_call")
+    s.add_argument("--max-calls", type=int, dest="max_calls", default=None)
+    s.add_argument("--max-usd", type=float, dest="max_usd", default=None)
     s.set_defaults(fn=cmd_run)
 
     s = sub.add_parser("status", help="one run, or all of them")
@@ -6225,6 +7692,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--usd-per-call", type=float, dest="usd_per_call")
     s.add_argument("--force", action="store_true",
                    help="resume even when the run failed on a spent provider quota (#926)")
+    s.add_argument("--max-calls", type=int, dest="max_calls", default=None,
+                   help="the run's total model-call cap across all its launches; "
+                        "without it a resume keeps the cap the run was started "
+                        "with, and a cap already spent stops the run before its "
+                        "first call (#1375)")
     s.set_defaults(fn=cmd_resume)
 
     s = sub.add_parser("portfolio",
@@ -6870,6 +8342,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "authentication and lists every run in the store)")
     s.set_defaults(fn=cmd_serve)
 
+    if with_lab:
+        lab = sub.add_parser("lab", help="every other verb, grouped; "
+                                         "`lab <verb>` runs it unchanged")
+        lab_sub = lab.add_subparsers(dest="lab_cmd", required=True)
+        _register_commands(_CommandMount(lab_sub, listed=True), with_lab=False)
+        # Same #420 contract as the top-level usage line: `run` is the
+        # detached worker, not a user verb, so it must not appear in the
+        # `{...}` metavar. Help already omits its line; choose-from already
+        # strips it via _visible_choices. The verb still parses (#1171).
+        lab_sub.metavar = "{" + ",".join(
+            n for n in lab_sub.choices if n not in _INTERNAL_COMMANDS) + "}"
+
     s = sub.add_parser("mcp", help="serve the tools over MCP (stdio by default; needs agentdescent[mcp])")
     s.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio",
                    help="stdio for hosts that spawn a subprocess (default); streamable-http "
@@ -6893,10 +8377,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: Path A only — doctor/plan/start/status/show/apply/…; "
                         "also AGENTDESCENT_MCP_ADVANCED=1)")
     s.set_defaults(fn=cmd_mcp)
-
-    sub.metavar = "{" + ",".join(n for n in sub.choices if n not in _INTERNAL_COMMANDS) + "}"
-    _accept_json_after_verb(sub)
-    return p
 
 
 def _accept_json_after_verb(sub: "argparse._SubParsersAction") -> None:

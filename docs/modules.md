@@ -71,7 +71,7 @@ and *how*, that is *what*.
 | `workspec` | a rollout as data: named callables instead of closures | [Execution](execution.md#work-has-to-be-describable-as-data-first) |
 | `sandbox` | workspace leases: one ceiling, one release path, reclaim what an owner abandoned | [Sandboxes](sandboxes.md#lifetime-leases-not-deletion-by-age) |
 | `sandbox_shared` | one ceiling across processes, counted from the lease directory | [Sandboxes](sandboxes.md#one-ceiling-across-processes) |
-| `sandbox_container` | the provider that makes a sandbox an actual boundary (needs docker/podman) | [Sandboxes](sandboxes.md#isolation-strength-three-levels) |
+| `sandbox_container` | the provider that makes a sandbox an actual boundary (needs docker/podman) | [Sandboxes](sandboxes.md#isolation-strength-four-levels) |
 
 ## How a change is accepted
 

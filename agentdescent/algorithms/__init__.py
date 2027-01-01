@@ -37,6 +37,7 @@ reproduces, so a result is never read as more than it is.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -196,12 +197,17 @@ class Algorithm:
         When the same slug also has an ``examples/<name>/`` research port, the
         card carries ``research_port`` and a ``fidelity_note`` so hosts never
         read a mechanism slice as the paper port (#384 fidelity addendum).
+        ``run`` is the copyable ``algorithms run`` recipe with ``--model`` /
+        ``--base-url`` so a host or a person who just listed the card can
+        plan without inventing the Path A verb or the flags ``plan`` requires
+        (#1293).
         """
         out: Dict[str, Any] = {
             "name": self.name, "summary": self.summary, "kinds": list(self.kinds),
             "fidelity": self.fidelity, "surface": "card", "source": self.source,
             "extra_calls": self.extra_calls, "doc": self.doc,
             "params": [p.to_dict() for p in self.params],
+            "run": run_recipe(self.name, self.kinds),
         }
         port = research_port_for(self.name)
         if port is not None:
@@ -214,6 +220,29 @@ class Algorithm:
         return out
 
 
+
+def run_recipe(name: str, kinds: Sequence[str]) -> str:
+    """The copyable ``algorithms run`` line ``show`` and ``describe`` print.
+
+    Names ``--model`` / ``--base-url`` so a copied recipe can plan; never
+    guesses a model name. The target placeholder follows the card's kinds
+    (#1293).
+    """
+    kinds = tuple(kinds)
+    if kinds == ("text",):
+        target = "<your-prompt.txt>"
+    elif kinds == ("skill_library",):
+        target = "<your-skill-library>"
+    elif "text" in kinds:
+        target = "<path>"
+    else:
+        target = "<your-skill-dir>"
+    return (
+        f"agentdescent algorithms run {name} {target} <your-cases.jsonl> "
+        f"--model <model> [--base-url <url>]"
+    )
+
+
 _REGISTRY: Dict[str, Algorithm] = {}
 #: Names registered by the shipped ``builtin`` module, for the generated catalog.
 _BUILTIN_NAMES: set = set()
@@ -222,6 +251,8 @@ _BUILTIN_NAMES: set = set()
 ENTRY_POINT_GROUP = "agentdescent.algorithms"
 _EXTERNAL_ERRORS: Dict[str, str] = {}
 _external_loaded = False
+_external_loading_thread: Optional[int] = None
+_EXTERNAL_LOCK = threading.Lock()
 
 #: Documented ``examples/`` research-port slugs that are *not* named Algorithm
 #: cards. ``algorithms show`` / ``run`` / MCP describe only accept registered
@@ -413,10 +444,19 @@ def kind_mismatch_message(algorithm: Algorithm, kind: str, *,
         if one is not None:
             if via == "run":
                 msg += (f"; to run {name} on one file, target it as text: "
-                        f"agentdescent algorithms run {name} {one} --kind text")
+                        f"agentdescent algorithms run {name} {one} --kind text "
+                        f"--model <model> [--base-url <url>]")
             else:
                 msg += (f"; to run {name} on one file, target it as text: "
-                        f"agentdescent init {one} --kind text ... --algorithm {name}")
+                        f"agentdescent init {one} --kind text ... --algorithm {name} "
+                        f"--model <model> [--base-url <url>]")
+            # #1251: the hint used to stop here, and following it with this
+            # kind's own cases.jsonl looked fine while every fixture stayed
+            # in a workspace the text runner does not have.
+            msg += (f"; a {kind} cases file stages its `fixtures` into a "
+                    f"workspace, and a text run has none, so inline each fixture "
+                    f"body in the prompt or reuse the prompt-inlined cases "
+                    f"`agentdescent demo --kind text --dir <dir>` writes")
     return msg
 
 
@@ -470,6 +510,8 @@ def resolve_params(algorithm: Algorithm, params: Optional[Mapping[str, Any]], *,
 
 _loaded = False
 _load_error: Optional[BaseException] = None
+_loading_thread: Optional[int] = None
+_LOAD_LOCK = threading.Lock()
 
 
 def _load_builtin() -> None:
@@ -478,17 +520,32 @@ def _load_builtin() -> None:
     A failure is remembered and raised again on every later call: retrying would
     hit a half-populated registry (``already registered``) and bury the real
     error under a confusing one."""
-    global _loaded, _load_error
+    global _loaded, _load_error, _loading_thread
     if _load_error is not None:
         raise _load_error
-    if not _loaded:
-        _loaded = True
+    if _loaded:
+        return
+    if _loading_thread == threading.get_ident():
+        return          # re-entered from the builtin import itself
+    # Another thread may be importing ``builtin`` right now. It used to see
+    # ``_loaded`` already set and read a registry that was still empty or
+    # half filled, so concurrent first calls (MCP tool calls run in parallel)
+    # answered ``available: []``. Wait for that load to finish instead.
+    with _LOAD_LOCK:
+        if _load_error is not None:
+            raise _load_error
+        if _loaded:
+            return
+        _loading_thread = threading.get_ident()
         try:
             from . import builtin  # noqa: F401  (registers on import)
             _BUILTIN_NAMES.update(_REGISTRY)
         except BaseException as e:
             _load_error = e
             raise
+        finally:
+            _loading_thread = None
+            _loaded = True
 
 
 def _load_external() -> None:
@@ -500,10 +557,23 @@ def _load_external() -> None:
     entry point loads to an :class:`Algorithm` (or a zero-argument callable
     returning one) and its name must match the entry point name.
     """
-    global _external_loaded
+    global _external_loaded, _external_loading_thread
     if _external_loaded:
         return
-    _external_loaded = True
+    if _external_loading_thread == threading.get_ident():
+        return          # re-entered from an entry point's own import
+    with _EXTERNAL_LOCK:
+        if _external_loaded:
+            return
+        _external_loading_thread = threading.get_ident()
+        try:
+            _load_external_points()
+        finally:
+            _external_loading_thread = None
+            _external_loaded = True
+
+
+def _load_external_points() -> None:
     from importlib import metadata
 
     try:

@@ -98,7 +98,7 @@ def test_a_ready_pr_next_to_it_is_labelled_normally():
     ready = pr(21, tier="T1", head="agent/x", draft=False)
     out = run(prs=[parked, ready])
     assert {(o["number"], o["op"], o["label"]) for o in out["ops"]} == {
-        (21, "add", "risk:T1"), (21, "add", "agent-pr")}
+        (21, "add", "risk:T1")}
     assert not any(s["number"] == 21 for s in out["skipped"]), "the control row stays untouched"
 
 

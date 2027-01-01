@@ -493,27 +493,8 @@ def _in_codex_plugin_dir(path: str) -> bool:
     return False
 
 
-def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
-    """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
-
-    ``init``, ``algorithms run`` and MCP ``algorithm_spec`` used to pick
-    ``claude_code`` only when ``.claude-plugin/`` exists and ``dsh`` otherwise,
-    so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode bundle
-    (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
-    for ``dsh``. The layout is read from the markers each host uses:
-
-    - ``.claude-plugin/`` -> ``claude_code``, or ``codex`` when the package is
-      inside Codex's plugin directory (``$CODEX_HOME/plugins/`` or
-      ``~/.codex/plugins/``), where Codex installs the same format (#1437)
-    - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
-    - ``config.toml`` or ``.codex/`` -> ``codex``
-    - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
-      ``skill/`` directory -> ``opencode``
-
-    With no marker the host stays ``dsh``, as before. When markers name more
-    than one host, or none is found, the note says so and names the ``host``
-    field, so the guess is not silent.
-    """
+def _plugin_host_markers(path: str) -> List[str]:
+    """Supported plugin hosts whose layout markers are present in ``path``."""
     p = os.path.expanduser(path)
     found: List[str] = []
     if os.path.exists(os.path.join(p, ".claude-plugin")):
@@ -537,6 +518,31 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
             or os.path.isfile(os.path.join(p, "opencode.json"))
             or os.path.exists(os.path.join(p, ".opencode")) or os.path.isdir(os.path.join(p, "skill"))):
         found.append("opencode")
+    return found
+
+
+def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
+    """The plugin host a directory is laid out for, and a note when that is a guess (#1414).
+
+    ``init``, ``algorithms run`` and MCP ``algorithm_spec`` used to pick
+    ``claude_code`` only when ``.claude-plugin/`` exists and ``dsh`` otherwise,
+    so a Codex bundle (``skills/`` + ``config.toml``) or an OpenCode bundle
+    (``skill/`` + ``opencode.jsonc``) got ``"host": "dsh"`` and ``plan`` asked
+    for ``dsh``. The layout is read from the markers each host uses:
+
+    - ``.claude-plugin/`` -> ``claude_code``, or ``codex`` when the package is
+      inside Codex's plugin directory (``$CODEX_HOME/plugins/`` or
+      ``~/.codex/plugins/``), where Codex installs the same format (#1437)
+    - ``cordis.patch.yml``, or a ``package.json`` with a ``dsh`` key -> ``dsh``
+    - ``config.toml`` or ``.codex/`` -> ``codex``
+    - ``opencode.json`` / ``opencode.jsonc``, ``.opencode/``, or the singular
+      ``skill/`` directory -> ``opencode``
+
+    With no marker the host stays ``dsh``, as before. When markers name more
+    than one host, or none is found, the note says so and names the ``host``
+    field, so the guess is not silent.
+    """
+    found = _plugin_host_markers(path)
     hosts = "`dsh`, `claude_code`, `codex` or `opencode`"
     if len(found) == 1:
         return found[0], None
@@ -551,6 +557,37 @@ def detect_plugin_host(path: str) -> Tuple[str, Optional[str]]:
         f"kind=plugin: {path} has layout markers of more than one host "
         f"({', '.join(found)}); wrote \"host\": \"{host}\" -- set `host` to "
         f"{hosts} if that is wrong")
+
+
+def is_grok_bot_scaffold(path: str) -> bool:
+    """Whether ``path`` is a Grok Bot scaffold written by ``install grok-bot`` (#1442).
+
+    A directory that also carries a supported plugin host's markers keeps that
+    host's behavior.
+    """
+    from .integrations import GROK_BOT_HOST_MD, GROK_BOT_MCP_EXAMPLE
+
+    p = os.path.expanduser(path)
+    return (os.path.isfile(os.path.join(p, GROK_BOT_HOST_MD))
+            and os.path.isfile(os.path.join(p, GROK_BOT_MCP_EXAMPLE))
+            and not _plugin_host_markers(p))
+
+
+def grok_bot_plugin_message(path: str) -> Optional[str]:
+    """Refusal for a Grok Bot scaffold targeted as ``kind: plugin``, else ``None``."""
+    if not is_grok_bot_scaffold(path):
+        return None
+    from .integrations import GROK_BOT_SKILL_REL
+
+    root = path.rstrip("/") or path
+    folders = nested_skills_on_disk(path) or ["/".join(GROK_BOT_SKILL_REL[:-1])]
+    skills = " or ".join(repr(os.path.join(root, *folder.split("/")))
+                         for folder in folders)
+    return (f"kind=plugin: target {path!r} is a Grok Bot scaffold; Grok Bot has no "
+            f"headless `kind: plugin` host. Evolve a skill inside it with "
+            f"--kind skill_dir (MCP algorithm_spec: kind='skill_dir') targeting "
+            f"{skills}, then use `apply --to <dir>` and save the result as a "
+            f"Grok Bot user skill")
 
 
 def guessed_plugin_bundle_note(path: str, kind: str) -> Optional[str]:
@@ -599,6 +636,10 @@ def starter_spec(path: str, *, kind: Optional[str] = None, data: Optional[str] =
     (:func:`starter_model_block`); left out, they are placeholders or follow the
     keys in the environment.
     """
+    if kind == "plugin":
+        why = grok_bot_plugin_message(path)
+        if why:
+            raise ValueError(why)
     if agent is None:
         agent = default_agent_ref()[0]
     llm = starter_model_block(model=model, base_url=base_url, key_env=key_env)
@@ -1876,6 +1917,10 @@ def write_starter_spec(
     if missing:
         raise ValueError(missing)
     target_kind = kind if kind is not None else guess_kind(path)
+    if target_kind == "plugin":
+        why = grok_bot_plugin_message(path)
+        if why:
+            raise ValueError(why)
     # Refuse a file target for a directory kind before starter_spec runs host
     # detection or anything is written (#1443), and never seed a skill_library
     # into a single-skill directory that already has a root SKILL.md (#1444).
@@ -6100,6 +6145,10 @@ def algorithms_run_payload(
     if missing:
         return {"ok": False, "error": missing, "_stage": "pre"}
     use_kind = kind if kind is not None else guess_kind(path)
+    if use_kind == "plugin":
+        why = grok_bot_plugin_message(path)
+        if why:
+            return {"ok": False, "error": why, "_stage": "pre"}
     if use_kind not in alg.kinds:
         msg = algorithms.kind_mismatch_message(
             alg, use_kind, target=path, prefix="algorithm", via="run")

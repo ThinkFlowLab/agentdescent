@@ -63,7 +63,8 @@ from .fusion import reflective_merge
 from .governance import HARNESS_BLAST_RADIUS, SKILL_BLAST_RADIUS
 from .policies import Policies
 from .rewards import SCORERS, command_scorer, scorer
-from .runners import _check_prompt_template, code_runner, gated_reward, tree_runner
+from .runners import (_check_prompt_template, _check_text_template, code_runner,
+                      gated_reward, tree_runner)
 from .skillspec import (SKILL_FILE, SkillLibraryValidator, SkillTreeValidator,
                         nested_skill_folders, nested_skill_note,
                         parse_skill_frontmatter, skill_names_in_library,
@@ -1361,6 +1362,11 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
                 _check_prompt_template(spec.prompt_template)
             except ValueError as e:
                 raise SpecError(str(e)) from None
+    if spec.kind == "text":
+        try:
+            _check_text_template(spec.template)
+        except ValueError as e:
+            raise SpecError(str(e)) from None
     if spec.kind == "policy_slot" and spec.algorithm is not None:
         raise SpecError("algorithm: not available for kind='policy_slot'; that kind "
                         "evolves one policy slot, not a recipe")

@@ -944,10 +944,13 @@ def _compose_policy_slot(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     # `rounds` deliberately low: a round here is `n_workers` inner searches, and
     # the recorded run asked for 8 and got 2 inside a 90-minute budget.
     defaults: Dict[str, Any] = {"rounds": 4, "n_workers": 2, "held_out_frac": 0.4}
+    policy_defaults = {k: kwargs[k] for k in _EVOLVE_RANGE_KNOBS if k in kwargs}
     kwargs.update({k: v for k, v in defaults.items() if k not in spec.evolve})
     kwargs.update(_evolve_pass_through(spec.evolve))
     kwargs.update(overrides)
     _resolve_evolve_counts(kwargs, defaults, _evolve_pass_through(spec.evolve))
+    _resolve_evolve_ranges(kwargs, policy_defaults, defaults,
+                           _evolve_pass_through(spec.evolve))
 
     # `policies` and `agg_config` are generic and were being dropped on the
     # floor here -- written in the spec, no error, no effect. They configure the
@@ -1228,6 +1231,38 @@ def _resolve_evolve_counts(knobs: Dict[str, Any], *layers: Mapping[str, Any]) ->
             _check_positive_evolve_count(key, knobs[key])
 
 
+_EVOLVE_RANGE_KNOBS = ("held_out_frac", "max_concurrency", "blast_radius")
+
+
+def _check_evolve_range(key: str, value: Any) -> None:
+    """Validate split, concurrency and layering knobs before planning (#1465)."""
+    if key == "max_concurrency":
+        _check_positive_evolve_count(key, value)
+        return
+    # Comparisons also refuse NaN and infinity, and do not overflow on large ints.
+    numeric = not isinstance(value, bool) and isinstance(value, (int, float))
+    if key == "held_out_frac":
+        if not numeric or not 0 < value < 1:
+            raise SpecError(f"evolve.held_out_frac: must be a number in (0, 1), "
+                            f"a fraction such as 0.3, got {value!r}")
+    elif key == "blast_radius":
+        if not numeric or not 0 <= value <= 1:
+            raise SpecError(f"evolve.blast_radius: must be a number in [0, 1], "
+                            f"got {value!r}")
+
+
+def _resolve_evolve_ranges(knobs: Dict[str, Any], *layers: Mapping[str, Any]) -> None:
+    """Validate effective ranges; null restores the preceding default (#1465)."""
+    for key in _EVOLVE_RANGE_KNOBS:
+        if key not in knobs or knobs[key] is None:
+            knobs.pop(key, None)
+            for layer in layers:
+                if layer.get(key) is not None:
+                    knobs[key] = layer[key]
+        if key in knobs:
+            _check_evolve_range(key, knobs[key])
+
+
 def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
     """Refuse a ``spec.evolve`` entry that ``evolve()`` could not use as given.
 
@@ -1262,6 +1297,8 @@ def check_evolve_knobs(evolve_knobs: Mapping[str, Any]) -> None:
             continue
         if key in ("rounds", "n_workers"):
             _check_positive_evolve_count(key, value)
+        if key in _EVOLVE_RANGE_KNOBS:
+            _check_evolve_range(key, value)
         if key in _EVOLVE_OBJECT_KNOBS_HANDLED or key in _json_knobs(params):
             continue
         raise SpecError(
@@ -1281,14 +1318,16 @@ def _evolve_pass_through(evolve_knobs: Mapping[str, Any]) -> Dict[str, Any]:
     ``agg_config`` that ``compose`` just built. Optional JSON knobs may keep
     ``null`` (their evolve() default is ``None``).
     ``rounds`` and ``n_workers`` drop null too, so null uses the kind's or
-    algorithm's default (#1456). See #392.
+    algorithm's default (#1456), as do ``held_out_frac``, ``max_concurrency``
+    and ``blast_radius`` (#1465). See #392.
     """
     import inspect
 
     params = inspect.signature(evolve).parameters
     keep_null = set(_json_knobs(params))
     return {k: v for k, v in evolve_knobs.items()
-            if v is not None or (k in keep_null and k not in ("rounds", "n_workers"))}
+            if v is not None or (k in keep_null and k not in (
+                ("rounds", "n_workers") + _EVOLVE_RANGE_KNOBS))}
 
 
 def _json_knobs(params: Mapping[str, Any]) -> List[str]:
@@ -1636,6 +1675,8 @@ def compose(spec: EvolveSpec, *, usage: Optional[Usage] = None,
     knobs: Dict[str, Any] = {**defaults, **(ov.knobs if ov else {}),
                              **_evolve_pass_through(spec.evolve), **overrides}
     _resolve_evolve_counts(knobs, defaults, ov.knobs if ov else {},
+                           _evolve_pass_through(spec.evolve))
+    _resolve_evolve_ranges(knobs, defaults, ov.knobs if ov else {},
                            _evolve_pass_through(spec.evolve))
     # A run-level call cap, from `max_calls` / `max_usd` (+ `usd_per_call`) or
     # from a caller's own CallLimit. Validated here, where `plan` also reaches,

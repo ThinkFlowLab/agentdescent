@@ -150,16 +150,36 @@ def _stage_into(ws: str, rendered: str, task: Task, *, prefix: str,
 
 def _check_prompt_template(template: object) -> None:
     """Reject a bad template before any rollout records an attempt (#1455)."""
+    _check_template(
+        template, name="prompt_template",
+        field_names=("prompt", "tree_dir", "name"),
+        type_error="must be a string or null")
+
+
+def _check_text_template(template: object) -> None:
+    """Reject a bad text template before planning or starting a run (#1463)."""
+    _check_template(
+        template, name="template", field_names=("skill", "prompt"),
+        type_error="must be a string")
+
+
+def _check_template(template: object, *, name: str,
+                    field_names: Tuple[str, ...], type_error: str) -> None:
     from string import Formatter
+
+    placeholders = ["{" + field + "}" for field in field_names]
+    allowed = (placeholders[0] + " and " + placeholders[1]
+               if len(placeholders) == 2 else
+               ", ".join(placeholders[:-1]) + " and " + placeholders[-1])
 
     def error(detail: str) -> ValueError:
         return ValueError(
-            "prompt_template: " + detail + "; allowed fields are {prompt}, "
-            "{tree_dir} and {name}. Escape literal braces as {{ and }}")
+            name + ": " + detail + "; allowed fields are " + allowed
+            + ". Escape literal braces as {{ and }}")
 
     if not isinstance(template, str):
-        raise error(f"must be a string or null, got {template!r}")
-    fields = {"prompt": "prompt", "tree_dir": "tree_dir", "name": "name"}
+        raise error(f"{type_error}, got {template!r}")
+    fields = {field: field for field in field_names}
     try:
         parts = list(Formatter().parse(template))
     except ValueError as e:
